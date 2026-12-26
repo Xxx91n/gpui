@@ -5,7 +5,13 @@ use std::{
     ops::{Deref, DerefMut},
     ptr::{self, NonNull},
     rc::Rc,
+    time::{Duration, Instant},
 };
+
+/// How long the arena keeps chunks that no clear in that time found in use. A frame that once
+/// needed more, such as the first one, which builds every view, would otherwise hold its peak for
+/// the life of the window.
+const KEEP_UNUSED_CHUNKS: Duration = Duration::from_secs(2);
 
 struct ArenaElement {
     value: *mut u8,
@@ -78,13 +84,17 @@ impl Chunk {
     }
 }
 
-pub struct Arena {
+pub(crate) struct Arena {
     chunks: Vec<Chunk>,
     elements: Vec<ArenaElement>,
     valid: Rc<Cell<bool>>,
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
     scope_depth: usize,
+    /// The most chunks a clear found in use since `trimmed`.
+    peak_chunks: usize,
+    /// When the arena last gave back the chunks it had not used.
+    trimmed: Instant,
 }
 
 impl Drop for Arena {
@@ -94,7 +104,7 @@ impl Drop for Arena {
 }
 
 impl Arena {
-    pub fn new(chunk_size: usize) -> Self {
+    pub(crate) fn new(chunk_size: usize) -> Self {
         let chunk_size = NonZeroUsize::try_from(chunk_size).unwrap();
         Self {
             chunks: vec![Chunk::new(chunk_size)],
@@ -103,17 +113,24 @@ impl Arena {
             current_chunk_index: 0,
             chunk_size,
             scope_depth: 0,
+            peak_chunks: 1,
+            trimmed: Instant::now(),
         }
     }
 
-    pub fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.chunks.len() * self.chunk_size.get()
+    }
+
+    /// Include worst-case padding because chunks are allocated with byte alignment.
+    pub(crate) fn fits_in_chunk<T>(&self) -> bool {
+        size_of::<T>() + align_of::<T>() - 1 <= self.chunk_size.get()
     }
 
     /// Marks the start of a scope (e.g. a window draw) whose allocations must stay
     /// live until the scope ends, even if `clear` is called by a nested scope in
     /// the meantime.
-    pub fn begin_scope(&mut self) {
+    pub(crate) fn begin_scope(&mut self) {
         self.scope_depth += 1;
     }
 
@@ -123,7 +140,7 @@ impl Arena {
     /// run while an enclosing scope still references arena memory, which is
     /// exactly the use-after-free this bookkeeping exists to prevent, so failing
     /// loudly here is preferable.
-    pub fn end_scope(&mut self) {
+    pub(crate) fn end_scope(&mut self) {
         self.scope_depth = self
             .scope_depth
             .checked_sub(1)
@@ -136,7 +153,7 @@ impl Arena {
     /// invocations on Windows, or opening a window from within a draw), the nested
     /// draw's clear must not free memory the outer draw still references, so it is
     /// deferred: the outer draw's own clear will drop both draws' allocations.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         if self.scope_depth == 0 {
             self.force_clear();
         } else {
@@ -154,11 +171,17 @@ impl Arena {
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }
+        self.peak_chunks = self.peak_chunks.max(self.current_chunk_index + 1);
         self.current_chunk_index = 0;
+        if self.trimmed.elapsed() >= KEEP_UNUSED_CHUNKS {
+            self.chunks.truncate(self.peak_chunks);
+            self.trimmed = Instant::now();
+            self.peak_chunks = 1;
+        }
     }
 
     #[inline(always)]
-    pub fn alloc<T>(&mut self, f: impl FnOnce() -> T) -> ArenaBox<T> {
+    pub(crate) fn alloc<T>(&mut self, f: impl FnOnce() -> T) -> ArenaBox<T> {
         #[inline(always)]
         unsafe fn inner_writer<T, F>(ptr: *mut T, f: F)
         where
@@ -215,14 +238,14 @@ impl Arena {
     }
 }
 
-pub struct ArenaBox<T: ?Sized> {
+pub(crate) struct ArenaBox<T: ?Sized> {
     ptr: *mut T,
     valid: Rc<Cell<bool>>,
 }
 
 impl<T: ?Sized> ArenaBox<T> {
     #[inline(always)]
-    pub fn map<U: ?Sized>(mut self, f: impl FnOnce(&mut T) -> &mut U) -> ArenaBox<U> {
+    pub(crate) fn map<U: ?Sized>(mut self, f: impl FnOnce(&mut T) -> &mut U) -> ArenaBox<U> {
         ArenaBox {
             ptr: f(&mut self),
             valid: self.valid,
@@ -261,6 +284,31 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use super::*;
+
+    #[test]
+    fn chunks_go_back_only_after_a_whole_period_without_use() {
+        let mut arena = Arena::new(64);
+        let fill = |arena: &mut Arena, chunks: usize| {
+            for _ in 0..chunks * 8 {
+                arena.alloc(|| [0u8; 8]);
+            }
+        };
+        fill(&mut arena, 3);
+        arena.clear();
+        assert_eq!(arena.capacity(), 3 * 64);
+
+        // The period that saw three chunks in use ends, so they all stay.
+        arena.trimmed -= KEEP_UNUSED_CHUNKS;
+        fill(&mut arena, 1);
+        arena.clear();
+        assert_eq!(arena.capacity(), 3 * 64);
+
+        // A whole period with one chunk in use gives the other two back.
+        arena.trimmed -= KEEP_UNUSED_CHUNKS;
+        fill(&mut arena, 1);
+        arena.clear();
+        assert_eq!(arena.capacity(), 64);
+    }
 
     #[test]
     fn test_arena() {

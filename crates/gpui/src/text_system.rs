@@ -1,31 +1,40 @@
+mod bidi;
+mod font_face_info;
 mod font_fallbacks;
 mod font_features;
+mod letter_spacing;
 mod line;
 mod line_layout;
 mod line_wrapper;
 
+pub use font_face_info::*;
 pub use font_fallbacks::*;
 pub use font_features::*;
 pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
-
+use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
-    StrikethroughStyle, TextRenderingMode, UnderlineStyle, px,
+    TextRenderingMode, px,
 };
-use anyhow::{Context as _, anyhow};
-use collections::{FxHashMap, FxHashSet};
+use anyhow::Context as _;
 use core::fmt;
 use derive_more::{Add, Deref, FromStr, Sub};
+use gpui_util::{
+    canonical_float_bits,
+    collections::{FxBuildHasher, FxHashMap, FxHashSet},
+};
+use hashlink::LruCache;
 use itertools::Itertools;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
 use std::{
     borrow::Cow,
+    cell::{Cell, RefCell},
     cmp,
     collections::VecDeque,
     fmt::{Debug, Display, Formatter},
@@ -36,21 +45,55 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// An opaque identifier for a specific font.
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
 #[repr(C)]
 pub struct FontId(pub usize);
 
+/// Letter spacing travels in the upper half of the ids of a line's font runs, so runs of one font
+/// spaced differently stay apart in every layout cache without a field of their own. Only
+/// [`LineLayoutCache`] sees such an id. The platform and the glyphs it returns hold plain ones.
+/// A target with 32-bit pointers has no room for it and lays text out unspaced.
+impl FontId {
+    const SPACING_SHIFT: u32 = 32;
+
+    pub(crate) fn spaced(self, spacing: LetterSpacing) -> Self {
+        match spacing.0 == 0. {
+            true => self,
+            false => Self(
+                self.0
+                    | (spacing.0.to_bits() as usize)
+                        .checked_shl(Self::SPACING_SHIFT)
+                        .unwrap_or_default(),
+            ),
+        }
+    }
+
+    /// The id the platform knows the font by.
+    pub(crate) fn plain(self) -> Self {
+        Self(self.0 & u32::MAX as usize)
+    }
+
+    pub(crate) fn letter_spacing(self) -> LetterSpacing {
+        let bits = self.0.checked_shr(Self::SPACING_SHIFT).unwrap_or_default();
+        LetterSpacing(f32::from_bits(bits as u32))
+    }
+}
+
 /// An opaque identifier for a specific font family.
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
 pub struct FontFamilyId(pub usize);
 
-/// Number of subpixel glyph variants along the X axis.
-pub const SUBPIXEL_VARIANTS_X: u8 = 4;
+/// Number of subpixel glyph variants along the X axis. Text on the pixel grid uses every other
+/// one, a quarter pixel apart, and text that moves or scales uses all of them.
+pub const SUBPIXEL_VARIANTS_X: u8 = 8;
 
-/// Number of subpixel glyph variants along the Y axis.
-pub const SUBPIXEL_VARIANTS_Y: u8 = 1;
+/// Number of subpixel glyph variants along the Y axis. Text that moves up or down between device
+/// pixels, such as a rising letter, is drawn at an eighth of a pixel rather than jumping a whole
+/// one.
+pub const SUBPIXEL_VARIANTS_Y: u8 = 8;
 
 // Leave enough room below the underline for its stroke while keeping it below the baseline.
 const UNDERLINE_DESCENT_OFFSET_FACTOR: f32 = 0.618;
@@ -64,9 +107,10 @@ pub fn underline_y_offset(line_height: Pixels, ascent: Pixels, descent: Pixels) 
 const MAX_REPORTED_MISSING_GLYPHS: usize = 1024;
 
 /// The spacing behavior required of a fallback font.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum FallbackFontClass {
     /// A proportionally spaced fallback font.
+    #[default]
     Proportional,
     /// A fixed-width fallback font.
     Monospace,
@@ -96,6 +140,67 @@ impl MissingGlyph {
     /// Returns the spacing behavior required of a fallback font.
     pub fn font_class(&self) -> FallbackFontClass {
         self.font_class
+    }
+
+    /// Reports each grapheme cluster of `text` that contains one of `missing_text_indices`, the
+    /// byte indices of glyphs that exhausted font fallback, once.
+    ///
+    /// A cluster's class is `font_class` of the font run the cluster's first missing glyph is in.
+    pub fn for_text_indices(
+        text: &str,
+        font_runs: &[FontRun],
+        missing_text_indices: impl IntoIterator<Item = usize>,
+        font_class: impl Fn(FontId) -> FallbackFontClass,
+    ) -> Vec<Self> {
+        let mut missing_text_indices = missing_text_indices.into_iter().peekable();
+        if missing_text_indices.peek().is_none() {
+            return Vec::new();
+        }
+        let mut missing_text_indices = missing_text_indices.collect::<Vec<_>>();
+        missing_text_indices.sort_unstable();
+        missing_text_indices.dedup();
+
+        let mut font_run_index = 0;
+        let mut font_run_end = font_runs.first().map_or(0, |font_run| font_run.len);
+        let mut missing_glyphs = Vec::new();
+        let mut missing_index = 0;
+        for (grapheme_start, grapheme) in text.grapheme_indices(true) {
+            let grapheme_end = grapheme_start + grapheme.len();
+            while missing_text_indices
+                .get(missing_index)
+                .is_some_and(|text_index| *text_index < grapheme_start)
+            {
+                missing_index += 1;
+            }
+            let Some(&text_index) = missing_text_indices.get(missing_index) else {
+                break;
+            };
+            if text_index >= grapheme_end {
+                continue;
+            }
+
+            while font_run_end <= text_index && font_run_index + 1 < font_runs.len() {
+                font_run_index += 1;
+                let Some(font_run) = font_runs.get(font_run_index) else {
+                    break;
+                };
+                font_run_end += font_run.len;
+            }
+            let class = font_runs
+                .get(font_run_index)
+                .or_else(|| font_runs.last())
+                .map_or(FallbackFontClass::Proportional, |font_run| {
+                    font_class(font_run.font_id)
+                });
+            missing_glyphs.push(Self::new(grapheme.to_owned().into(), class));
+            while missing_text_indices
+                .get(missing_index)
+                .is_some_and(|text_index| *text_index < grapheme_end)
+            {
+                missing_index += 1;
+            }
+        }
+        missing_glyphs
     }
 }
 
@@ -227,18 +332,109 @@ impl Drop for MissingGlyphReceiver {
     }
 }
 
+/// Maximum number of glyph raster bounds retained by [`TextSystem`].
+///
+/// Each entry is roughly a hundred bytes, so 65,536 entries cap the cache near
+/// 6 MiB while comfortably holding several thousand glyphs across multiple
+/// sizes, scale factors, and CJK sets. Without a cap, font-size animations,
+/// zooming, and display scale changes grow the map for the lifetime of the
+/// process.
+const MAX_RASTER_BOUNDS: usize = 1 << 16;
+const MAX_IDLE_WRAPPERS: usize = 64;
+
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
-    font_ids_by_font: RwLock<FxHashMap<Font, Result<FontId>>>,
+    fonts: RwLock<FontCache>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
-    wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<LineWrapper>>>,
-    font_runs_pool: Mutex<Vec<Vec<FontRun>>>,
+    wrapper_pool: Mutex<LruCache<FontIdWithSize, CharWidthCache, FxBuildHasher>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
     font_generation: Arc<AtomicUsize>,
     missing_glyph_reporter: Arc<MissingGlyphReporter>,
     missing_glyph_receiver: Mutex<Option<MissingGlyphReceiver>>,
+}
+
+#[derive(Clone)]
+enum CachedFont {
+    Direct(FontId),
+    Fallback(FontId),
+    Missing(Arc<anyhow::Error>),
+}
+
+#[derive(Default)]
+struct FontCache {
+    resolutions: FxHashMap<Font, CachedFont>,
+    direct_fonts: FxHashMap<FontId, Font>,
+}
+
+impl FontCache {
+    fn insert(&mut self, font: Font, resolution: CachedFont) {
+        if let CachedFont::Direct(id) = resolution {
+            self.direct_fonts.entry(id).or_insert_with(|| font.clone());
+        }
+        self.resolutions.insert(font, resolution);
+    }
+}
+
+macro_rules! text_measurement_methods {
+    () => {
+        /// Returns the font-wide bounds scaled to the given size in y-up coordinates.
+        /// Variable font instances can extend beyond these bounds.
+        pub fn bounding_box(&self, font_id: FontId, font_size: Pixels) -> Bounds<Pixels> {
+            self.read_metrics(font_id, |metrics| metrics.bounding_box(font_size))
+        }
+
+        /// Returns the number of font design units per em.
+        pub fn units_per_em(&self, font_id: FontId) -> u32 {
+            self.read_metrics(font_id, |metrics| metrics.units_per_em)
+        }
+
+        /// Returns the height of capital letters in the given font and size.
+        pub fn cap_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+            self.read_metrics(font_id, |metrics| metrics.cap_height(font_size))
+        }
+
+        /// Returns the x-height of the given font and size.
+        pub fn x_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+            self.read_metrics(font_id, |metrics| metrics.x_height(font_size))
+        }
+
+        /// Returns the recommended distance above the baseline.
+        pub fn ascent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+            self.read_metrics(font_id, |metrics| metrics.ascent(font_size))
+        }
+
+        /// Returns the recommended distance below the baseline. Negative, like
+        /// [`FontMetrics::descent`].
+        pub fn descent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+            self.read_metrics(font_id, |metrics| metrics.descent(font_size))
+        }
+
+        /// Returns the recommended baseline offset for the given font and line height.
+        pub fn baseline_offset(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+            line_height: Pixels,
+        ) -> Pixels {
+            self.read_metrics(font_id, |metrics| {
+                metrics.baseline_offset(font_size, line_height)
+            })
+        }
+
+        /// Returns the width of a character shaped in isolation. Summing these
+        /// widths need not give the width of a string shaped as a whole.
+        pub fn layout_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Pixels {
+            let mut buffer = [0; 4];
+            let text = ch.encode_utf8(&mut buffer);
+            let run = FontRun {
+                len: text.len(),
+                font_id,
+            };
+            self.single_char_width(text, font_size, &[run])
+        }
+    };
 }
 
 impl TextSystem {
@@ -250,13 +446,12 @@ impl TextSystem {
             platform_text_system,
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
-            font_ids_by_font: RwLock::default(),
-            wrapper_pool: Mutex::default(),
-            font_runs_pool: Mutex::default(),
+            fonts: RwLock::default(),
+            wrapper_pool: Mutex::new(LruCache::with_hasher(MAX_IDLE_WRAPPERS, FxBuildHasher)),
             fallback_font_stack: smallvec![
                 // TODO: Remove this when Linux have implemented setting fallbacks.
-                font(".ZedMono"),
-                font(".ZedSans"),
+                font("Lilex"),
+                font("IBM Plex Sans"),
                 font("Helvetica"),
                 font("Segoe UI"),     // Windows
                 font("Ubuntu"),       // Gnome (Ubuntu)
@@ -289,14 +484,61 @@ impl TextSystem {
         names
     }
 
+    pub(crate) fn platform(&self) -> &dyn PlatformTextSystem {
+        self.platform_text_system.as_ref()
+    }
+
+    /// Try the requested families in order before using the system fallback stack.
+    pub(crate) fn resolve_font_stack(
+        &self,
+        mut font: Font,
+        mut families: impl Iterator<Item = SharedString>,
+    ) -> Option<FontId> {
+        let mut ids = self.fonts.upgradable_read();
+        let default_family = font.family.clone();
+        while let Some(family) = families.next() {
+            font.family = family;
+            let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) else {
+                continue;
+            };
+            let fallbacks = families
+                .map(|family| family.to_string())
+                .collect::<Vec<_>>();
+            if !fallbacks.is_empty() {
+                font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+                if let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) {
+                    return Some(id);
+                }
+            }
+            return Some(id);
+        }
+        std::iter::once(default_family)
+            .chain(
+                self.fallback_font_stack
+                    .iter()
+                    .map(|fallback| fallback.family.clone()),
+            )
+            .find_map(|family| {
+                font.family = family;
+                match self.lookup_font(&mut ids, &font) {
+                    CachedFont::Direct(id) => Some(id),
+                    CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
+                }
+            })
+    }
+
     /// Add a font's data to the text system.
     ///
-    /// Cached font resolution and line layouts are invalidated after installation.
+    /// Cached font resolution, pooled character widths and line layouts are invalidated
+    /// after installation. Acquire a new line wrapper to use the updated fonts.
     /// Layouts already in progress may complete against the previous font set.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
-        self.font_ids_by_font.write().clear();
+        *self.fonts.write() = FontCache::default();
+        self.raster_bounds.write().clear();
         self.missing_glyph_reporter.reset();
+        let mut pool = self.wrapper_pool.lock();
+        pool.clear();
         self.font_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -326,40 +568,9 @@ impl TextSystem {
         self.missing_glyph_reporter.report(missing_glyphs);
     }
 
-    /// Get the FontId for the configure font family and style.
-    fn font_id(&self, font: &Font) -> Result<FontId> {
-        fn clone_font_id_result(font_id: &Result<FontId>) -> Result<FontId> {
-            match font_id {
-                Ok(font_id) => Ok(*font_id),
-                Err(err) => Err(anyhow!("{err}")),
-            }
-        }
-
-        let font_id = self
-            .font_ids_by_font
-            .read()
-            .get(font)
-            .map(clone_font_id_result);
-        if let Some(font_id) = font_id {
-            font_id
-        } else {
-            let font_id = self.platform_text_system.font_id(font);
-            self.font_ids_by_font
-                .write()
-                .insert(font.clone(), clone_font_id_result(&font_id));
-            font_id
-        }
-    }
-
     /// Get the Font for the Font Id.
     pub fn get_font_for_id(&self, id: FontId) -> Option<Font> {
-        let lock = self.font_ids_by_font.read();
-        lock.iter()
-            .filter_map(|(font, result)| match result {
-                Ok(font_id) if *font_id == id => Some(font.clone()),
-                _ => None,
-            })
-            .next()
+        self.fonts.read().direct_fonts.get(&id).cloned()
     }
 
     /// Resolves the specified font, falling back to the default font stack if
@@ -369,23 +580,12 @@ impl TextSystem {
     ///
     /// Panics if the font and none of the fallbacks can be resolved.
     pub fn resolve_font(&self, font: &Font) -> FontId {
-        if let Ok(font_id) = self.font_id(font) {
-            return font_id;
+        if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
+            self.fonts.read().resolutions.get(font)
+        {
+            return *font_id;
         }
-        for fallback in &self.fallback_font_stack {
-            if let Ok(font_id) = self.font_id(fallback) {
-                return font_id;
-            }
-        }
-
-        panic!(
-            "failed to resolve font '{}' or any of the fallbacks: {}",
-            font.family,
-            self.fallback_font_stack
-                .iter()
-                .map(|fallback| &fallback.family)
-                .join(", ")
-        );
+        self.resolve_font_uncached(font)
     }
 
     /// Prewarm any system font caches needed to shape text.
@@ -404,12 +604,7 @@ impl TextSystem {
         self.platform_text_system.prewarm_fonts(&font_ids);
     }
 
-    /// Get the bounding box for the given font and font size.
-    /// A font's bounding box is the smallest rectangle that could enclose all glyphs
-    /// in the font. superimposed over one another.
-    pub fn bounding_box(&self, font_id: FontId, font_size: Pixels) -> Bounds<Pixels> {
-        self.read_metrics(font_id, |metrics| metrics.bounding_box(font_size))
-    }
+    text_measurement_methods!();
 
     /// Get the typographic bounds for the given character, in the given font and size.
     pub fn typographic_bounds(
@@ -442,96 +637,52 @@ impl TextSystem {
         Ok(result * font_size)
     }
 
-    // Consider removing this?
-    /// Returns the shaped layout width of for the given character, in the given font and size.
-    pub fn layout_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Pixels {
-        let mut buffer = [0; 4];
-        let buffer = ch.encode_utf8(&mut buffer);
+    fn single_char_width(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> Pixels {
         self.platform_text_system
-            .layout_line(
-                buffer,
-                font_size,
-                &[FontRun {
-                    len: buffer.len(),
-                    font_id,
-                    letter_spacing: LetterSpacing::default(),
-                }],
-            )
+            .layout_line(text, font_size, runs)
             .width
     }
 
-    /// Returns the width of an `em`.
-    ///
-    /// Uses the width of the `m` character in the given font and size.
+    /// Returns the typographic bounds width of `m`. One CSS `em` is the font size itself.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use typographic_bounds(font_id, font_size, 'm')?.size.width instead"
+    )]
     pub fn em_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
         Ok(self.typographic_bounds(font_id, font_size, 'm')?.size.width)
     }
 
-    /// Returns the advance width of an `em`.
-    ///
-    /// Uses the advance width of the `m` character in the given font and size.
+    /// Returns the advance of `m`. One CSS `em` is the font size itself.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use advance(font_id, font_size, 'm')?.width instead"
+    )]
     pub fn em_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
         Ok(self.advance(font_id, font_size, 'm')?.width)
     }
 
-    /// Returns the width of an `ch`.
-    ///
-    /// Uses the width of the `0` character in the given font and size.
+    /// Returns the typographic bounds width of `0`. For `ch`, use [`Self::ch_advance`].
+    #[deprecated(
+        since = "0.4.0",
+        note = "use ch_advance for ch or typographic_bounds(font_id, font_size, '0')?.size.width for glyph bounds instead"
+    )]
     pub fn ch_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
         Ok(self.typographic_bounds(font_id, font_size, '0')?.size.width)
     }
 
-    /// Returns the advance width of an `ch`.
+    /// Returns the horizontal advance of `0`, the measure used for one CSS `ch`.
     ///
-    /// Uses the advance width of the `0` character in the given font and size.
+    /// Returns an error rather than synthesizing a fallback if the glyph cannot be measured.
     pub fn ch_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
         Ok(self.advance(font_id, font_size, '0')?.width)
     }
 
-    /// Get the number of font size units per 'em square',
-    /// Per MDN: "an abstract square whose height is the intended distance between
-    /// lines of type in the same type size"
-    pub fn units_per_em(&self, font_id: FontId) -> u32 {
-        self.read_metrics(font_id, |metrics| metrics.units_per_em)
-    }
-
-    /// Get the height of a capital letter in the given font and size.
-    pub fn cap_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.cap_height(font_size))
-    }
-
-    /// Get the height of the x character in the given font and size.
-    pub fn x_height(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.x_height(font_size))
-    }
-
-    /// Get the recommended distance from the baseline for the given font
-    pub fn ascent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.ascent(font_size))
-    }
-
-    /// Get the recommended distance below the baseline for the given font,
-    /// in single spaced text.
-    pub fn descent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.read_metrics(font_id, |metrics| metrics.descent(font_size))
-    }
-
-    /// Get the recommended baseline offset for the given font and line height.
-    pub fn baseline_offset(
-        &self,
-        font_id: FontId,
-        font_size: Pixels,
-        line_height: Pixels,
-    ) -> Pixels {
-        let ascent = self.ascent(font_id, font_size);
-        let descent = self.descent(font_id, font_size);
-        let padding_top = (line_height - ascent - descent) / 2.;
-        padding_top + ascent
-    }
-
     fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
-        let lock = self.font_metrics.upgradable_read();
+        if let Some(metrics) = self.font_metrics.read().get(&font_id) {
+            return read(metrics);
+        }
 
+        let lock = self.font_metrics.upgradable_read();
         if let Some(metrics) = lock.get(&font_id) {
             read(metrics)
         } else {
@@ -545,39 +696,47 @@ impl TextSystem {
 
     /// Returns a handle to a line wrapper, for the given font and font size.
     pub fn line_wrapper(self: &Arc<Self>, font: Font, font_size: Pixels) -> LineWrapperHandle {
-        let lock = &mut self.wrapper_pool.lock();
+        let font_generation = self.font_generation.load(Ordering::Acquire);
         let font_id = self.resolve_font(&font);
-        let wrappers = lock
-            .entry(FontIdWithSize { font_id, font_size })
-            .or_default();
-        let wrapper = wrappers
-            .pop()
-            .unwrap_or_else(|| LineWrapper::new(font_id, font_size, self.clone()));
+        let char_widths = self
+            .wrapper_pool
+            .lock()
+            .remove(&FontIdWithSize { font_id, font_size })
+            .unwrap_or_default();
+        let wrapper = LineWrapper::new(font_id, font_size, self.clone(), char_widths);
 
         LineWrapperHandle {
             wrapper: Some(wrapper),
             text_system: self.clone(),
+            font_generation,
         }
     }
 
     /// Get the rasterized size and location of a specific, rendered glyph.
     pub(crate) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        if let Some(bounds) = self.raster_bounds.read().get(params) {
+            return Ok(*bounds);
+        }
+
         let raster_bounds = self.raster_bounds.upgradable_read();
         if let Some(bounds) = raster_bounds.get(params) {
             Ok(*bounds)
         } else {
             let mut raster_bounds = RwLockUpgradableReadGuard::upgrade(raster_bounds);
             let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
+            if raster_bounds.len() >= MAX_RASTER_BOUNDS {
+                raster_bounds.clear();
+            }
             raster_bounds.insert(params.clone(), bounds);
             Ok(bounds)
         }
     }
 
-    pub(crate) fn rasterize_glyph(
+    pub(crate) fn rasterize_glyph_with_bounds(
         &self,
         params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        let raster_bounds = self.raster_bounds(params)?;
         self.platform_text_system
             .rasterize_glyph(params, raster_bounds)
     }
@@ -597,12 +756,89 @@ impl TextSystem {
         self.platform_text_system
             .recommended_rendering_mode(font_id, font_size)
     }
+
+    fn lookup_font(
+        &self,
+        ids: &mut RwLockUpgradableReadGuard<'_, FontCache>,
+        font: &Font,
+    ) -> CachedFont {
+        if let Some(cached) = ids.resolutions.get(font) {
+            return cached.clone();
+        }
+        let cached = match self.platform_text_system.font_id(font) {
+            Ok(id) => CachedFont::Direct(id),
+            Err(error) => CachedFont::Missing(Arc::new(error)),
+        };
+        ids.with_upgraded(|ids| {
+            ids.insert(font.clone(), cached.clone());
+        });
+        cached
+    }
+
+    fn resolve_font_uncached(&self, font: &Font) -> FontId {
+        let mut font_error = None;
+        let font_id = {
+            let mut font_ids = self.fonts.upgradable_read();
+            if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
+                font_ids.resolutions.get(font)
+            {
+                return *font_id;
+            }
+
+            let mut lookup_font =
+                |candidate: &Font| match self.lookup_font(&mut font_ids, candidate) {
+                    CachedFont::Direct(font_id) => Some(font_id),
+                    CachedFont::Fallback(_) => None,
+                    CachedFont::Missing(error) => {
+                        if candidate == font {
+                            font_error = Some(error);
+                        }
+                        None
+                    }
+                };
+
+            if let Some(font_id) = lookup_font(font) {
+                Some(font_id)
+            } else {
+                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                if let Some(font_id) = font_id {
+                    font_ids.with_upgraded(|font_ids| {
+                        font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
+                    });
+                }
+                font_id
+            }
+        };
+        if let Some(error) = font_error {
+            log::warn!("failed to load font {font:?}: {error:#}");
+        }
+        font_id.unwrap_or_else(|| {
+            panic!(
+                "failed to resolve font '{}' or any of the fallbacks: {}",
+                font.family,
+                self.fallback_font_stack
+                    .iter()
+                    .map(|fallback| &fallback.family)
+                    .join(", ")
+            );
+        })
+    }
+}
+
+const MAX_DENSE_FONT_METRICS: usize = 256;
+
+struct WindowFontCache {
+    font_generation: usize,
+    font_ids_by_font: FxHashMap<Font, FontId>,
+    font_metrics: Vec<Option<FontMetrics>>,
 }
 
 /// The GPUI text layout subsystem.
 #[derive(Deref)]
 pub struct WindowTextSystem {
     line_layout_cache: LineLayoutCache,
+    font_runs_buffer: Cell<Vec<FontRun>>,
+    font_cache: RefCell<WindowFontCache>,
     #[deref]
     text_system: Arc<TextSystem>,
 }
@@ -610,13 +846,64 @@ pub struct WindowTextSystem {
 impl WindowTextSystem {
     /// Create a new WindowTextSystem with the given TextSystem.
     pub fn new(text_system: Arc<TextSystem>) -> Self {
+        let font_generation = text_system.font_generation.load(Ordering::Acquire);
         Self {
             line_layout_cache: LineLayoutCache::new(
                 text_system.platform_text_system.clone(),
                 text_system.font_generation.clone(),
             ),
+            font_runs_buffer: Cell::default(),
+            font_cache: RefCell::new(WindowFontCache {
+                font_generation,
+                font_ids_by_font: FxHashMap::default(),
+                font_metrics: Vec::new(),
+            }),
             text_system,
         }
+    }
+
+    /// See [`TextSystem::resolve_font`].
+    pub fn resolve_font(&self, font: &Font) -> FontId {
+        let generation = self.font_generation();
+        {
+            let mut cache = self.font_cache.borrow_mut();
+            if cache.font_generation != generation {
+                cache.font_ids_by_font.clear();
+                cache.font_generation = generation;
+            }
+            if let Some(&font_id) = cache.font_ids_by_font.get(font) {
+                return font_id;
+            }
+        }
+
+        let font_id = self.text_system.resolve_font(font);
+        let mut cache = self.font_cache.borrow_mut();
+        if cache.font_generation == self.font_generation() {
+            cache.font_ids_by_font.insert(font.clone(), font_id);
+        }
+        font_id
+    }
+
+    fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
+        if let Some(Some(metrics)) = self.font_cache.borrow().font_metrics.get(font_id.0) {
+            return read(metrics);
+        }
+        let metrics = self.text_system.read_metrics(font_id, |metrics| *metrics);
+        if font_id.0 < MAX_DENSE_FONT_METRICS {
+            let mut cache = self.font_cache.borrow_mut();
+            if cache.font_metrics.len() <= font_id.0 {
+                cache.font_metrics.resize(font_id.0 + 1, None);
+            }
+            cache.font_metrics[font_id.0] = Some(metrics);
+        }
+        read(&metrics)
+    }
+
+    text_measurement_methods!();
+
+    /// Changes whenever fonts are added, which can change how any text is shaped.
+    pub(crate) fn font_generation(&self) -> usize {
+        self.text_system.font_generation.load(Ordering::Acquire)
     }
 
     pub(crate) fn layout_index(&self) -> LineLayoutIndex {
@@ -629,6 +916,11 @@ impl WindowTextSystem {
 
     pub(crate) fn truncate_layouts(&self, index: LineLayoutIndex) {
         self.line_layout_cache.truncate_layouts(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_frame_wrapped_line_count(&self) -> usize {
+        self.line_layout_cache.last_frame_wrapped_line_count()
     }
 
     /// Shape the given line, at the given font_size, for painting to the screen.
@@ -678,77 +970,10 @@ impl WindowTextSystem {
         }
     }
 
-    /// Shape the given line using a caller-provided content hash as the cache key.
-    ///
-    /// This enables cache hits without materializing a contiguous `SharedString` for the text.
-    /// If the cache misses, `materialize_text` is invoked to produce the `SharedString` for shaping.
-    ///
-    /// Contract (caller enforced):
-    /// - Same `text_hash` implies identical text content (collision risk accepted by caller).
-    /// - `text_len` should be the UTF-8 byte length of the text (helps reduce accidental collisions).
-    ///
-    /// Like [`Self::shape_line`], this must be used only for single-line text (no `\n`).
-    pub fn shape_line_by_hash(
-        &self,
-        text_hash: u64,
-        text_len: usize,
-        font_size: Pixels,
-        runs: &[TextRun],
-        force_width: Option<Pixels>,
-        materialize_text: impl FnOnce() -> SharedString,
-    ) -> ShapedLine {
-        let mut decoration_runs = SmallVec::<[DecorationRun; 32]>::new();
-        for run in runs {
-            if let Some(last_run) = decoration_runs.last_mut()
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-                && last_run.background_color == run.background_color
-            {
-                last_run.len += run.len as u32;
-                continue;
-            }
-            decoration_runs.push(DecorationRun {
-                len: run.len as u32,
-                color: run.color,
-                background_color: run.background_color,
-                underline: run.underline,
-                strikethrough: run.strikethrough,
-            });
-        }
-
-        let mut used_force_width = force_width;
-        let layout = self.layout_line_by_hash(
-            text_hash,
-            text_len,
-            font_size,
-            runs,
-            used_force_width,
-            || {
-                let text = materialize_text();
-                debug_assert!(
-                    text.find('\n').is_none(),
-                    "text argument should not contain newlines"
-                );
-                text
-            },
-        );
-
-        // We only materialize actual text on cache miss; on hit we avoid allocations.
-        // Since `ShapedLine` carries a `SharedString`, use an empty placeholder for hits.
-        // NOTE: Callers must not rely on `ShapedLine.text` for content when using this API.
-        let text: SharedString = SharedString::new_static("");
-
-        ShapedLine {
-            layout,
-            text,
-            decoration_runs,
-        }
-    }
-
     /// Shape a multi line string of text, at the given font_size, for painting to the screen.
     /// Subsets of the text can be styled independently with the `runs` parameter.
     /// If `wrap_width` is provided, the line breaks will be adjusted to fit within the given width.
+    /// `line_clamp` counts both hard and soft rows. The last row can overflow horizontally.
     pub fn shape_text(
         &self,
         text: SharedString,
@@ -757,17 +982,19 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        if line_clamp == Some(0) {
+            return Ok(SmallVec::new());
+        }
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
-        let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
+        let mut font_runs = self.font_runs_buffer.take();
 
         let mut lines = SmallVec::new();
-        let mut max_wrap_lines = line_clamp;
-        let mut wrapped_lines = 0;
+        let mut remaining = line_clamp;
 
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
 
-            let mut decoration_runs = <Vec<DecorationRun>>::with_capacity(32);
+            let mut decoration_runs = <Vec<DecorationRun>>::new();
             let mut run_start = line_start;
             while run_start < line_end {
                 let Some(run) = runs.peek_mut() else {
@@ -796,10 +1023,9 @@ impl WindowTextSystem {
                     true
                 };
 
-                let font_id = self.resolve_font(&run.font);
+                let font_id = self.resolve_font(&run.font).spaced(run.font.letter_spacing);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
-                    && run.font.letter_spacing == font_run.letter_spacing
                     && !decoration_changed
                 {
                     font_run.len += run_len_within_line;
@@ -807,7 +1033,6 @@ impl WindowTextSystem {
                     font_runs.push(FontRun {
                         len: run_len_within_line,
                         font_id,
-                        letter_spacing: run.font.letter_spacing,
                     });
                 }
 
@@ -819,14 +1044,10 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self.line_layout_cache.layout_wrapped_line(
-                &line_text,
-                font_size,
-                &font_runs,
-                wrap_width,
-                max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
-            );
-            wrapped_lines += layout.wrap_boundaries.len();
+            let layout = self
+                .line_layout_cache
+                .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, remaining);
+            remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {
                 layout,
@@ -841,40 +1062,24 @@ impl WindowTextSystem {
                     runs.next();
                 }
             }
+            remaining != Some(0)
         };
 
-        let mut split_lines = text.split('\n');
-
-        // Special case single lines to prevent allocating a sharedstring
-        if let Some(first_line) = split_lines.next()
-            && let Some(second_line) = split_lines.next()
-        {
+        if let Some((first, rest)) = text.split_once('\n') {
             let mut line_start = 0;
-            process_line(
-                SharedString::new(first_line),
-                line_start,
-                line_start + first_line.len(),
-            );
-            line_start += first_line.len() + '\n'.len_utf8();
-            process_line(
-                SharedString::new(second_line),
-                line_start,
-                line_start + second_line.len(),
-            );
-            for line_text in split_lines {
-                line_start += line_text.len() + '\n'.len_utf8();
-                process_line(
-                    SharedString::new(line_text),
-                    line_start,
-                    line_start + line_text.len(),
-                );
+            for line_text in std::iter::once(first).chain(rest.split('\n')) {
+                let line_end = line_start + line_text.len();
+                if !process_line(SharedString::new(line_text), line_start, line_end) {
+                    break;
+                }
+                line_start = line_end + 1;
             }
         } else {
             let end = text.len();
             process_line(text, 0, end);
         }
 
-        self.font_runs_pool.lock().push(font_runs);
+        self.font_runs_buffer.set(font_runs);
 
         Ok(lines)
     }
@@ -887,15 +1092,28 @@ impl WindowTextSystem {
     /// Subsets of the line can be styled independently with the `runs` parameter.
     /// Generally, you should prefer to use [`Self::shape_line`] instead, which
     /// can be painted directly.
-    pub fn layout_line(
+    pub fn layout_line<Text>(
         &self,
-        text: &str,
+        text: Text,
         font_size: Pixels,
         runs: &[TextRun],
         force_width: Option<Pixels>,
-    ) -> Arc<LineLayout> {
+    ) -> Arc<LineLayout>
+    where
+        Text: AsRef<str>,
+        SharedString: From<Text>,
+    {
+        let font_runs = self.font_runs(runs);
+        let layout = self
+            .line_layout_cache
+            .layout_line(text, font_size, &font_runs, force_width);
+        self.font_runs_buffer.set(font_runs);
+        layout
+    }
+
+    fn font_runs(&self, runs: &[TextRun]) -> Vec<FontRun> {
         let mut last_run = None::<&TextRun>;
-        let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
+        let mut font_runs = self.font_runs_buffer.take();
         font_runs.clear();
 
         for run in runs.iter() {
@@ -912,10 +1130,9 @@ impl WindowTextSystem {
                 true
             };
 
-            let font_id = self.resolve_font(&run.font);
+            let font_id = self.resolve_font(&run.font).spaced(run.font.letter_spacing);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
-                && run.font.letter_spacing == font_run.letter_spacing
                 && !decoration_changed
             {
                 font_run.len += run.len;
@@ -923,172 +1140,26 @@ impl WindowTextSystem {
                 font_runs.push(FontRun {
                     len: run.len,
                     font_id,
-                    letter_spacing: run.font.letter_spacing,
                 });
             }
         }
 
-        let layout = self.line_layout_cache.layout_line(
-            &SharedString::new(text),
-            font_size,
-            &font_runs,
-            force_width,
-        );
-
-        self.font_runs_pool.lock().push(font_runs);
-
-        layout
+        font_runs
     }
 
-    /// Returns the shaped layout width of for the given character, in the given font and size.
-    pub fn layout_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Pixels {
-        let mut buffer = [0; 4];
-        let buffer: &_ = ch.encode_utf8(&mut buffer);
+    fn single_char_width(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> Pixels {
         self.line_layout_cache
-            .layout_line(
-                buffer,
-                font_size,
-                &[FontRun {
-                    len: buffer.len(),
-                    font_id,
-                    letter_spacing: LetterSpacing::default(),
-                }],
-                None,
-            )
+            .layout_line(text, font_size, runs, None)
             .width
     }
 
-    /// Returns the shaped layout width of an `em`.
+    /// Returns the shaped layout width of `m`. One CSS `em` is the font size itself.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use layout_width(font_id, font_size, 'm') instead"
+    )]
     pub fn em_layout_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
         self.layout_width(font_id, font_size, 'm')
-    }
-
-    /// Probe the line layout cache using a caller-provided content hash, without allocating.
-    ///
-    /// Returns `Some(layout)` if the layout is already cached in either the current frame
-    /// or the previous frame. Returns `None` if it is not cached.
-    ///
-    /// Contract (caller enforced):
-    /// - Same `text_hash` implies identical text content (collision risk accepted by caller).
-    /// - `text_len` should be the UTF-8 byte length of the text (helps reduce accidental collisions).
-    pub fn try_layout_line_by_hash(
-        &self,
-        text_hash: u64,
-        text_len: usize,
-        font_size: Pixels,
-        runs: &[TextRun],
-        force_width: Option<Pixels>,
-    ) -> Option<Arc<LineLayout>> {
-        let mut last_run = None::<&TextRun>;
-        let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
-        font_runs.clear();
-
-        for run in runs.iter() {
-            let decoration_changed = if let Some(last_run) = last_run
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-            // we do not consider differing background color relevant, as it does not affect glyphs
-            // && last_run.background_color == run.background_color
-            {
-                false
-            } else {
-                last_run = Some(run);
-                true
-            };
-
-            let font_id = self.resolve_font(&run.font);
-            if let Some(font_run) = font_runs.last_mut()
-                && font_id == font_run.font_id
-                && run.font.letter_spacing == font_run.letter_spacing
-                && !decoration_changed
-            {
-                font_run.len += run.len;
-            } else {
-                font_runs.push(FontRun {
-                    len: run.len,
-                    font_id,
-                    letter_spacing: run.font.letter_spacing,
-                });
-            }
-        }
-
-        let layout = self.line_layout_cache.try_layout_line_by_hash(
-            text_hash,
-            text_len,
-            font_size,
-            &font_runs,
-            force_width,
-        );
-
-        self.font_runs_pool.lock().push(font_runs);
-
-        layout
-    }
-
-    /// Layout the given line of text using a caller-provided content hash as the cache key.
-    ///
-    /// This enables cache hits without materializing a contiguous `SharedString` for the text.
-    /// If the cache misses, `materialize_text` is invoked to produce the `SharedString` for shaping.
-    ///
-    /// Contract (caller enforced):
-    /// - Same `text_hash` implies identical text content (collision risk accepted by caller).
-    /// - `text_len` should be the UTF-8 byte length of the text (helps reduce accidental collisions).
-    pub fn layout_line_by_hash(
-        &self,
-        text_hash: u64,
-        text_len: usize,
-        font_size: Pixels,
-        runs: &[TextRun],
-        force_width: Option<Pixels>,
-        materialize_text: impl FnOnce() -> SharedString,
-    ) -> Arc<LineLayout> {
-        let mut last_run = None::<&TextRun>;
-        let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
-        font_runs.clear();
-
-        for run in runs.iter() {
-            let decoration_changed = if let Some(last_run) = last_run
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-            // we do not consider differing background color relevant, as it does not affect glyphs
-            // && last_run.background_color == run.background_color
-            {
-                false
-            } else {
-                last_run = Some(run);
-                true
-            };
-
-            let font_id = self.resolve_font(&run.font);
-            if let Some(font_run) = font_runs.last_mut()
-                && font_id == font_run.font_id
-                && run.font.letter_spacing == font_run.letter_spacing
-                && !decoration_changed
-            {
-                font_run.len += run.len;
-            } else {
-                font_runs.push(FontRun {
-                    len: run.len,
-                    font_id,
-                    letter_spacing: run.font.letter_spacing,
-                });
-            }
-        }
-
-        let layout = self.line_layout_cache.layout_line_by_hash(
-            text_hash,
-            text_len,
-            font_size,
-            &font_runs,
-            force_width,
-            materialize_text,
-        );
-
-        self.font_runs_pool.lock().push(font_runs);
-
-        layout
     }
 }
 
@@ -1102,19 +1173,24 @@ struct FontIdWithSize {
 pub struct LineWrapperHandle {
     wrapper: Option<LineWrapper>,
     text_system: Arc<TextSystem>,
+    font_generation: usize,
 }
 
 impl Drop for LineWrapperHandle {
     fn drop(&mut self) {
-        let mut state = self.text_system.wrapper_pool.lock();
         let wrapper = self.wrapper.take().unwrap();
-        state
-            .get_mut(&FontIdWithSize {
-                font_id: wrapper.font_id,
-                font_size: wrapper.font_size,
-            })
-            .unwrap()
-            .push(wrapper);
+        let key = FontIdWithSize {
+            font_id: wrapper.font_id,
+            font_size: wrapper.font_size,
+        };
+        let Some(widths) = wrapper.into_poolable_widths() else {
+            return;
+        };
+        let mut pool = self.text_system.wrapper_pool.lock();
+        if self.font_generation != self.text_system.font_generation.load(Ordering::Acquire) {
+            return;
+        }
+        pool.insert(key, widths);
     }
 }
 
@@ -1134,7 +1210,7 @@ impl DerefMut for LineWrapperHandle {
 
 /// The degree of blackness or stroke thickness of a font. This value ranges from 100.0 to 900.0,
 /// with 400.0 as normal.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize, Add, Sub, FromStr)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Add, Sub, FromStr)]
 #[serde(transparent)]
 pub struct FontWeight(pub f32);
 
@@ -1157,9 +1233,21 @@ impl Default for FontWeight {
     }
 }
 
+impl PartialEq for FontWeight {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
+impl PartialOrd for FontWeight {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(crate::geometry::canonical_float_cmp(self.0, other.0))
+    }
+}
+
 impl Hash for FontWeight {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u32(u32::from_be_bytes(self.0.to_be_bytes()));
+        canonical_float_bits(self.0).hash(state);
     }
 }
 
@@ -1249,6 +1337,47 @@ impl Display for FontStyle {
     }
 }
 
+/// How to align text within the element
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum TextAlign {
+    /// Align the text to the left of the element
+    #[default]
+    Left,
+
+    /// Center the text within the element
+    Center,
+
+    /// Align the text to the right of the element
+    Right,
+}
+
+/// The properties that can be applied to an underline.
+#[derive(
+    Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct UnderlineStyle {
+    /// The thickness of the underline.
+    pub thickness: Pixels,
+
+    /// The color of the underline.
+    pub color: Option<Hsla>,
+
+    /// Whether the underline should be wavy, like in a spell checker.
+    pub wavy: bool,
+}
+
+/// The properties that can be applied to a strikethrough.
+#[derive(
+    Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct StrikethroughStyle {
+    /// The thickness of the strikethrough.
+    pub thickness: Pixels,
+
+    /// The color of the strikethrough.
+    pub color: Option<Hsla>,
+}
+
 /// A styled run of text, for use in [`crate::TextLayout`].
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct TextRun {
@@ -1285,7 +1414,7 @@ pub struct GlyphId(pub u32);
 /// This struct identifies a specific glyph rendering configuration including
 /// font, size, subpixel positioning, and scale factor. It's used to look up
 /// cached raster bounds and sprite atlas entries.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 #[expect(missing_docs)]
 pub struct RenderGlyphParams {
     pub font_id: FontId,
@@ -1296,20 +1425,49 @@ pub struct RenderGlyphParams {
     pub is_emoji: bool,
     pub subpixel_rendering: bool,
     pub dilation: u8,
+    /// Whether the rasterizer may fit the glyph's outline to the pixel grid. Text that moves or
+    /// scales is drawn unhinted, so its shape follows its size and place smoothly.
+    pub hinted: bool,
+}
+
+impl RenderGlyphParams {
+    fn key(&self) -> impl Eq + Hash {
+        let Self {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            scale_factor,
+            is_emoji,
+            subpixel_rendering,
+            dilation,
+            hinted,
+        } = self;
+        (
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            canonical_float_bits(*scale_factor),
+            is_emoji,
+            subpixel_rendering,
+            dilation,
+            hinted,
+        )
+    }
+}
+
+impl PartialEq for RenderGlyphParams {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
 }
 
 impl Eq for RenderGlyphParams {}
 
 impl Hash for RenderGlyphParams {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.font_id.0.hash(state);
-        self.glyph_id.0.hash(state);
-        self.font_size.0.to_bits().hash(state);
-        self.subpixel_variant.hash(state);
-        self.scale_factor.to_bits().hash(state);
-        self.is_emoji.hash(state);
-        self.subpixel_rendering.hash(state);
-        self.dilation.hash(state);
+        self.key().hash(state);
     }
 }
 
@@ -1381,6 +1539,7 @@ pub struct FontMetrics {
     pub ascent: f32,
 
     /// The vertical distance from the baseline of the font to the bottom of the glyph covers.
+    /// Negative, as it lies below the baseline.
     pub descent: f32,
 
     /// The recommended additional space to add between lines of type.
@@ -1398,8 +1557,8 @@ pub struct FontMetrics {
     /// The height of a lowercase x.
     pub x_height: f32,
 
-    /// The outer limits of the area that the font covers.
-    /// Corresponds to the xMin / xMax / yMin / yMax values in the OpenType `head` table
+    /// The font-wide bounds in unscaled, y-up font units, corresponding to the
+    /// OpenType `head` table. Variable instances can extend beyond these bounds.
     pub bounding_box: Bounds<f32>,
 }
 
@@ -1439,22 +1598,27 @@ impl FontMetrics {
         Pixels((self.x_height / self.units_per_em as f32) * font_size.0)
     }
 
-    /// Returns the outer limits of the area that the font covers in pixels.
+    /// Scales the font-wide bounds to pixels, preserving the font's y-up coordinates.
     pub fn bounding_box(&self, font_size: Pixels) -> Bounds<Pixels> {
         (self.bounding_box / self.units_per_em as f32 * font_size.0).map(px)
     }
+
+    /// Returns the recommended baseline offset for the given font size and line height.
+    pub fn baseline_offset(&self, font_size: Pixels, line_height: Pixels) -> Pixels {
+        let ascent = self.ascent(font_size);
+        // `descent` is negative here, unlike `LineLayout::descent`, which text painting uses to
+        // center the glyphs.
+        let descent = -self.descent(font_size);
+        let padding_top = (line_height - ascent - descent) / 2.;
+        padding_top + ascent
+    }
 }
 
-/// Maps well-known virtual font names to their concrete equivalents.
+/// Maps `.SystemUIFont` to `system`, the platform's UI font family, and returns other names unchanged.
 #[allow(unused)]
 pub fn font_name_with_fallbacks<'a>(name: &'a str, system: &'a str) -> &'a str {
-    // Note: the "Zed Plex" fonts were deprecated as we are not allowed to use "Plex"
-    // in a derived font name. They are essentially indistinguishable from IBM Plex/Lilex,
-    // and so retained here for backward compatibility.
     match name {
         ".SystemUIFont" => system,
-        ".ZedSans" | "Zed Plex Sans" => "IBM Plex Sans",
-        ".ZedMono" | "Zed Plex Mono" => "Lilex",
         _ => name,
     }
 }
@@ -1465,14 +1629,226 @@ pub fn font_name_with_fallbacks_shared<'a>(
     name: &'a SharedString,
     system: &'a SharedString,
 ) -> &'a SharedString {
-    // Note: the "Zed Plex" fonts were deprecated as we are not allowed to use "Plex"
-    // in a derived font name. They are essentially indistinguishable from IBM Plex/Lilex,
-    // and so retained here for backward compatibility.
     match name.as_str() {
         ".SystemUIFont" => system,
-        ".ZedSans" | "Zed Plex Sans" => const { &SharedString::new_static("IBM Plex Sans") },
-        ".ZedMono" | "Zed Plex Mono" => const { &SharedString::new_static("Lilex") },
         _ => name,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod font_resolution_tests {
+    use super::*;
+    use crate::{NoopTextSystem, point, size};
+
+    #[test]
+    fn caches_resolved_font_fallbacks() {
+        let mut text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
+        let requested = font("Missing Font").bold().italic();
+        let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
+        {
+            let mut font_ids = text_system.fonts.write();
+            font_ids.insert(requested.clone(), missing.clone());
+            for fallback in &text_system.fallback_font_stack {
+                font_ids.insert(fallback.clone(), missing.clone());
+            }
+            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(42)));
+        }
+
+        assert_eq!(text_system.resolve_font(&requested), FontId(42));
+        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
+
+        text_system.fallback_font_stack.clear();
+        assert_eq!(text_system.resolve_font(&requested), FontId(42));
+    }
+
+    pub(crate) struct CountingTextSystem {
+        pub(crate) font_id_calls: AtomicUsize,
+        pub(crate) font_metrics_calls: AtomicUsize,
+        pub(crate) raster_bounds_calls: AtomicUsize,
+        pub(crate) rasterize_calls: AtomicUsize,
+        returned_font_id: AtomicUsize,
+    }
+
+    impl CountingTextSystem {
+        pub(crate) fn new(initial_font_id: usize) -> Self {
+            Self {
+                font_id_calls: AtomicUsize::new(0),
+                font_metrics_calls: AtomicUsize::new(0),
+                raster_bounds_calls: AtomicUsize::new(0),
+                rasterize_calls: AtomicUsize::new(0),
+                returned_font_id: AtomicUsize::new(initial_font_id),
+            }
+        }
+    }
+
+    impl PlatformTextSystem for CountingTextSystem {
+        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            self.returned_font_id.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn font_id(&self, _descriptor: &Font) -> Result<FontId> {
+            self.font_id_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FontId(self.returned_font_id.load(Ordering::SeqCst)))
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.font_metrics_calls.fetch_add(1, Ordering::SeqCst);
+            let mut metrics = NoopTextSystem::new().font_metrics(font_id);
+            metrics.units_per_em = 1000 + font_id.0 as u32;
+            metrics
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem::new().glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            self.raster_bounds_calls.fetch_add(1, Ordering::SeqCst);
+            if params.glyph_id == GlyphId(0) {
+                Ok(Bounds::default())
+            } else {
+                Ok(Bounds {
+                    origin: point(DevicePixels(1), DevicePixels(2)),
+                    size: size(DevicePixels(8), DevicePixels(10)),
+                })
+            }
+        }
+        fn rasterize_glyph(
+            &self,
+            _params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            self.rasterize_calls.fetch_add(1, Ordering::SeqCst);
+            Ok((
+                raster_bounds.size,
+                vec![0xff; (raster_bounds.size.width.0 * raster_bounds.size.height.0) as usize],
+            ))
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            NoopTextSystem::new().layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[test]
+    fn reverse_lookup_keeps_the_first_direct_match_until_font_installation() {
+        let system = Arc::new(TextSystem::new(Arc::new(CountingTextSystem::new(3))));
+        let direct = font("Test Mono");
+        let id = system.resolve_font(&direct);
+        assert_eq!(system.resolve_font(&font("Alias")), id);
+        assert_eq!(system.get_font_for_id(id), Some(direct));
+        system.add_fonts(Vec::new()).unwrap();
+        assert_eq!(system.get_font_for_id(id), None);
+    }
+
+    #[test]
+    fn window_text_system_caches_font_resolution_and_metrics() {
+        let platform = Arc::new(CountingTextSystem::new(3));
+        let text_system = Arc::new(TextSystem::new(platform.clone()));
+        let window_text_system = WindowTextSystem::new(text_system.clone());
+        let target_font = font("Test Mono");
+
+        assert_eq!(window_text_system.resolve_font(&target_font), FontId(3));
+        text_system.fonts.write().resolutions.clear();
+        assert_eq!(window_text_system.resolve_font(&target_font), FontId(3));
+        assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), 1);
+
+        text_system.add_fonts(Vec::new()).unwrap();
+        assert_eq!(window_text_system.resolve_font(&target_font), FontId(4));
+        assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), 2);
+
+        let dense_font = FontId(2);
+        let overflow_font = FontId(MAX_DENSE_FONT_METRICS + 7);
+        assert_eq!(window_text_system.units_per_em(dense_font), 1002);
+        assert_eq!(
+            window_text_system.bounding_box(dense_font, px(16.)),
+            text_system.bounding_box(dense_font, px(16.))
+        );
+        assert_eq!(
+            window_text_system.baseline_offset(dense_font, px(16.), px(24.)),
+            text_system.baseline_offset(dense_font, px(16.), px(24.))
+        );
+        assert_eq!(
+            window_text_system.units_per_em(overflow_font),
+            1000 + overflow_font.0 as u32
+        );
+        assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 2);
+
+        text_system.font_metrics.write().clear();
+        assert_eq!(window_text_system.units_per_em(dense_font), 1002);
+        assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            window_text_system.units_per_em(overflow_font),
+            1000 + overflow_font.0 as u32
+        );
+        assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[cfg(test)]
+mod line_wrapper_pool_tests {
+    use super::*;
+    use crate::NoopTextSystem;
+
+    #[test]
+    fn wrapper_pool_evicts_the_least_recently_returned_size() {
+        let system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let checkout = |size| system.line_wrapper(font("Lilex"), px(size as f32));
+        let font_id = system.resolve_font(&font("Lilex"));
+        for size in 1..=MAX_IDLE_WRAPPERS {
+            drop(checkout(size));
+        }
+        drop(checkout(1));
+        drop(checkout(MAX_IDLE_WRAPPERS + 1));
+        let pool = system.wrapper_pool.lock();
+        for size in 1..=MAX_IDLE_WRAPPERS + 1 {
+            assert_eq!(
+                pool.contains_key(&FontIdWithSize {
+                    font_id,
+                    font_size: px(size as f32),
+                }),
+                size != 2
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_pool_is_bounded_across_sizes() {
+        let system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let held = system.line_wrapper(font("Lilex"), px(12.));
+        for step in 1..=512 {
+            drop(system.line_wrapper(font("Lilex"), px(12. + step as f32 / 64.)));
+        }
+        drop(held);
+        assert!(system.wrapper_pool.lock().len() <= MAX_IDLE_WRAPPERS);
+    }
+
+    #[test]
+    fn pooled_line_wrappers_do_not_retain_text_system() {
+        let text_system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let weak_text_system = Arc::downgrade(&text_system);
+
+        let mut wrapper = text_system.line_wrapper(font("Lilex"), px(16.));
+        let fragments = [LineFragment::text("hello world")];
+        wrapper
+            .wrap_line(&fragments, px(40.), IndentAdjustment::default())
+            .for_each(drop);
+        drop(wrapper);
+        drop(text_system);
+
+        assert!(weak_text_system.upgrade().is_none());
     }
 }
 
@@ -1514,6 +1890,40 @@ mod missing_glyph_tests {
         assert!(reporter.sender.is_empty());
     }
 
+    #[test]
+    fn missing_glyphs_are_reported_once_per_grapheme_with_their_run_class() {
+        let text = "x\u{0301}ab\u{0301}";
+        let runs = [
+            FontRun {
+                len: "x\u{0301}".len(),
+                font_id: FontId(0),
+            },
+            FontRun {
+                len: "ab\u{0301}".len(),
+                font_id: FontId(1),
+            },
+        ];
+        let font_class = |font_id| {
+            if font_id == FontId(1) {
+                FallbackFontClass::Monospace
+            } else {
+                FallbackFontClass::Proportional
+            }
+        };
+        let b_mark = "x\u{0301}ab".len();
+
+        let missing_glyphs =
+            MissingGlyph::for_text_indices(text, &runs, [b_mark, 0, "x".len(), b_mark], font_class);
+
+        assert_eq!(
+            missing_glyphs,
+            [
+                MissingGlyph::new("x\u{0301}".into(), FallbackFontClass::Proportional),
+                MissingGlyph::new("b\u{0301}".into(), FallbackFontClass::Monospace),
+            ]
+        );
+    }
+
     fn missing_glyph_channel() -> (MissingGlyphReporter, MissingGlyphReceiver) {
         let (sender, receiver) = async_channel::bounded(MAX_REPORTED_MISSING_GLYPHS);
         let generation = Arc::<AtomicUsize>::default();
@@ -1531,5 +1941,85 @@ mod missing_glyph_tests {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+}
+
+#[cfg(test)]
+mod raster_bounds_tests {
+    use super::*;
+    use crate::NoopTextSystem;
+
+    fn params(glyph: u32) -> RenderGlyphParams {
+        RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(glyph),
+            font_size: px(13.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+            hinted: true,
+        }
+    }
+
+    #[test]
+    fn raster_bounds_never_exceeds_its_cap() {
+        let text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
+        let glyphs = MAX_RASTER_BOUNDS as u32 + 3;
+        for glyph in 0..glyphs {
+            text_system.raster_bounds(&params(glyph)).unwrap();
+            assert!(text_system.raster_bounds.read().len() <= MAX_RASTER_BOUNDS);
+        }
+        // The table was emptied once when full; entries added after are retained.
+        assert_eq!(text_system.raster_bounds.read().len(), 3);
+        assert!(
+            text_system
+                .raster_bounds
+                .read()
+                .contains_key(&params(glyphs - 1))
+        );
+        // Previously evicted entries are measured again on demand.
+        text_system.raster_bounds(&params(0)).unwrap();
+        assert_eq!(text_system.raster_bounds.read().len(), 4);
+    }
+
+    #[test]
+    fn add_fonts_clears_cached_raster_bounds() {
+        let text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
+        text_system.raster_bounds(&params(7)).unwrap();
+        assert_eq!(text_system.raster_bounds.read().len(), 1);
+
+        text_system.add_fonts(Vec::new()).unwrap();
+        assert!(text_system.raster_bounds.read().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod baseline_offset_tests {
+    use super::*;
+    use crate::NoopTextSystem;
+
+    #[test]
+    fn baseline_offset_centers_glyphs_in_line_height() {
+        let platform = Arc::new(NoopTextSystem::new());
+        let text_system = TextSystem::new(platform.clone());
+        let font_id = text_system.resolve_font(&font(".ZedSans"));
+        let font_size = px(10.);
+        let line_height = px(20.);
+
+        // NoopTextSystem: ascent 1025 and descent -275 per 1000 units.
+        let ascent = text_system.ascent(font_id, font_size);
+        let descent = text_system.descent(font_id, font_size);
+        assert_eq!((ascent, descent), (px(10.25), px(-2.75)));
+
+        let baseline = text_system.baseline_offset(font_id, font_size, line_height);
+        assert_eq!(baseline, px(13.75));
+        // The same space above the ascent as below the descent.
+        assert_eq!(baseline - ascent, line_height - baseline + descent);
+
+        // Text is painted on the baseline of its layout.
+        let layout = platform.layout_line("a", font_size, &[FontRun { font_id, len: 1 }]);
+        assert_eq!(layout.baseline_offset(line_height), baseline);
     }
 }

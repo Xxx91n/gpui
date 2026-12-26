@@ -1,11 +1,16 @@
-use collections::BTreeMap;
 use gpui_util::post_inc;
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     fmt::Debug,
+    mem,
     rc::Rc,
 };
 
+/// Stores subscriptions for a single emitter.
+pub(crate) struct SingleSubscriberSet<Callback>(Rc<RefCell<SingleSubscriberSetState<Callback>>>);
+
+/// Stores subscriptions for emitters.
 pub(crate) struct SubscriberSet<EmitterKey, Callback>(
     Rc<RefCell<SubscriberSetState<EmitterKey, Callback>>>,
 );
@@ -17,13 +22,19 @@ impl<EmitterKey, Callback> Clone for SubscriberSet<EmitterKey, Callback> {
 }
 
 struct SubscriberSetState<EmitterKey, Callback> {
-    subscribers: BTreeMap<EmitterKey, Option<BTreeMap<usize, Subscriber<Callback>>>>,
+    subscribers: BTreeMap<EmitterKey, BTreeMap<usize, Subscriber<Callback>>>,
     next_subscriber_id: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubscriberState {
+    Pending,
+    Active,
+    Dropped,
+}
+
 struct Subscriber<Callback> {
-    active: Rc<Cell<bool>>,
-    dropped: Rc<Cell<bool>>,
+    state: Rc<Cell<SubscriberState>>,
     callback: Callback,
 }
 
@@ -32,72 +43,84 @@ where
     EmitterKey: 'static + Ord + Clone + Debug,
     Callback: 'static,
 {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Rc::new(RefCell::new(SubscriberSetState {
             subscribers: Default::default(),
             next_subscriber_id: 0,
         })))
     }
 
-    /// Inserts a new [`Subscription`] for the given `emitter_key`. By default, subscriptions
-    /// are inert, meaning that they won't be listed when calling `[SubscriberSet::remove]` or `[SubscriberSet::retain]`.
-    /// This method returns a tuple of a [`Subscription`] and an `impl FnOnce`, and you can use the latter
-    /// to activate the [`Subscription`].
-    pub fn insert(
+    /// Inserts an immediately active subscription for the given emitter.
+    pub(crate) fn insert(&self, emitter_key: EmitterKey, callback: Callback) -> Subscription {
+        let (subscription, activate) = self.insert_pending(emitter_key, callback);
+        activate();
+        subscription
+    }
+
+    /// Inserts a pending subscription and returns its handle and activation function.
+    ///
+    /// Pending callbacks are skipped by `retain` and excluded from `remove` until activated.
+    pub(crate) fn insert_pending(
         &self,
         emitter_key: EmitterKey,
         callback: Callback,
     ) -> (Subscription, impl FnOnce() + use<EmitterKey, Callback>) {
-        let active = Rc::new(Cell::new(false));
-        let dropped = Rc::new(Cell::new(false));
+        let state = Rc::new(Cell::new(SubscriberState::Pending));
         let mut lock = self.0.borrow_mut();
         let subscriber_id = post_inc(&mut lock.next_subscriber_id);
         lock.subscribers
             .entry(emitter_key.clone())
             .or_default()
-            .get_or_insert_with(Default::default)
             .insert(
                 subscriber_id,
                 Subscriber {
-                    active: active.clone(),
-                    dropped: dropped.clone(),
+                    state: state.clone(),
                     callback,
                 },
             );
-        let this = self.0.clone();
+        let this = Rc::downgrade(&self.0);
 
         let subscription = Subscription {
-            unsubscribe: Some(Box::new(move || {
-                dropped.set(true);
+            unsubscribe: Some(Box::new({
+                let state = state.clone();
+                move || {
+                    state.set(SubscriberState::Dropped);
 
-                let mut lock = this.borrow_mut();
-                let Some(subscribers) = lock.subscribers.get_mut(&emitter_key) else {
-                    return;
-                };
+                    let Some(this) = this.upgrade() else {
+                        return;
+                    };
+                    let mut lock = this.borrow_mut();
+                    let Some(subscribers) = lock.subscribers.get_mut(&emitter_key) else {
+                        return;
+                    };
 
-                if let Some(subscribers) = subscribers {
-                    subscribers.remove(&subscriber_id);
+                    let removed = subscribers.remove(&subscriber_id);
                     if subscribers.is_empty() {
                         lock.subscribers.remove(&emitter_key);
                     }
+                    drop(lock);
+                    drop(removed);
                 }
             })),
         };
-        (subscription, move || active.set(true))
+        (subscription, move || {
+            if state.get() == SubscriberState::Pending {
+                state.set(SubscriberState::Active);
+            }
+        })
     }
 
-    pub fn remove(
+    pub(crate) fn remove(
         &self,
         emitter: &EmitterKey,
     ) -> impl IntoIterator<Item = Callback> + use<EmitterKey, Callback> {
         let subscribers = self.0.borrow_mut().subscribers.remove(emitter);
         subscribers
-            .unwrap_or_default()
             .map(|s| s.into_values())
             .into_iter()
             .flatten()
             .filter_map(|subscriber| {
-                if subscriber.active.get() {
+                if subscriber.state.get() == SubscriberState::Active {
                     Some(subscriber.callback)
                 } else {
                     None
@@ -107,39 +130,149 @@ where
 
     /// Call the given callback for each subscriber to the given emitter.
     /// If the callback returns false, the subscriber is removed.
-    pub fn retain<F>(&self, emitter: &EmitterKey, mut f: F)
+    pub(crate) fn retain<F>(&self, emitter: &EmitterKey, mut f: F)
     where
         F: FnMut(&mut Callback) -> bool,
     {
+        // We do not remove here upfront to reduce BTreeMap shuffling churn
         let Some(mut subscribers) = self
             .0
             .borrow_mut()
             .subscribers
             .get_mut(emitter)
-            .and_then(|s| s.take())
+            .map(mem::take)
         else {
             return;
         };
 
-        subscribers.retain(|_, subscriber| {
-            if !subscriber.active.get() {
-                return true;
-            }
-            if subscriber.dropped.get() {
-                return false;
-            }
-            let keep = f(&mut subscriber.callback);
-            keep && !subscriber.dropped.get()
-        });
+        let _cancelled = Subscriber::retain_batch(&mut subscribers, &mut f);
         let mut lock = self.0.borrow_mut();
 
-        // Add any new subscribers that were added while invoking the callback.
-        if let Some(Some(new_subscribers)) = lock.subscribers.remove(emitter) {
-            subscribers.extend(new_subscribers);
+        if subscribers.is_empty() {
+            if lock
+                .subscribers
+                .get(emitter)
+                .is_some_and(|subscribers| subscribers.is_empty())
+            {
+                lock.subscribers.remove(emitter);
+            }
+            return;
         }
 
-        if !subscribers.is_empty() {
-            lock.subscribers.insert(emitter.clone(), Some(subscribers));
+        // Add any new subscribers that were added while invoking the callback.
+        lock.subscribers
+            .entry(emitter.clone())
+            .or_default()
+            .append(&mut subscribers);
+    }
+}
+
+struct SingleSubscriberSetState<Callback> {
+    subscribers: BTreeMap<usize, Subscriber<Callback>>,
+    next_subscriber_id: usize,
+}
+
+impl<Callback> Clone for SingleSubscriberSet<Callback> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<Callback: 'static> SingleSubscriberSet<Callback> {
+    pub(crate) fn new() -> Self {
+        Self(Rc::new(RefCell::new(SingleSubscriberSetState {
+            subscribers: BTreeMap::new(),
+            next_subscriber_id: 0,
+        })))
+    }
+
+    /// Inserts an immediately active subscription.
+    pub(crate) fn insert(&self, callback: Callback) -> Subscription {
+        let (subscription, activate) = self.insert_pending(callback);
+        activate();
+        subscription
+    }
+
+    /// Inserts a pending subscription and returns its handle and activation function.
+    ///
+    /// Pending callbacks are skipped by `retain` and excluded from `remove` until activated.
+    pub(crate) fn insert_pending(
+        &self,
+        callback: Callback,
+    ) -> (Subscription, impl FnOnce() + use<Callback>) {
+        let state = Rc::new(Cell::new(SubscriberState::Pending));
+        let mut lock = self.0.borrow_mut();
+        let subscriber_id = post_inc(&mut lock.next_subscriber_id);
+        lock.subscribers.insert(
+            subscriber_id,
+            Subscriber {
+                state: state.clone(),
+                callback,
+            },
+        );
+        let this = self.0.clone();
+
+        let subscription = Subscription {
+            unsubscribe: Some(Box::new({
+                let state = state.clone();
+                move || {
+                    state.set(SubscriberState::Dropped);
+                    let removed = this.borrow_mut().subscribers.remove(&subscriber_id);
+                    drop(removed);
+                }
+            })),
+        };
+        (subscription, move || {
+            if state.get() == SubscriberState::Pending {
+                state.set(SubscriberState::Active);
+            }
+        })
+    }
+
+    /// Removes all subscriptions and returns the active callbacks in registration order.
+    pub(crate) fn remove(&self) -> impl IntoIterator<Item = Callback> + use<Callback> {
+        let subscribers = mem::take(&mut self.0.borrow_mut().subscribers);
+        subscribers.into_values().filter_map(|subscriber| {
+            if subscriber.state.get() == SubscriberState::Active {
+                Some(subscriber.callback)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Invokes each active callback, removing subscriptions for which `f` returns false.
+    pub(crate) fn retain(&self, mut f: impl FnMut(&mut Callback) -> bool) {
+        let mut subscribers = mem::take(&mut self.0.borrow_mut().subscribers);
+        let _cancelled = Subscriber::retain_batch(&mut subscribers, &mut f);
+        self.0.borrow_mut().subscribers.append(&mut subscribers);
+    }
+}
+
+impl<Callback> Subscriber<Callback> {
+    /// Drop callbacks cancelled by later subscribers only after restoring the batch
+    /// and releasing the registry borrow. Their captures may cancel more subscribers.
+    fn retain_batch(
+        subscribers: &mut BTreeMap<usize, Self>,
+        f: &mut impl FnMut(&mut Callback) -> bool,
+    ) -> Vec<Self> {
+        subscribers.retain(|_, subscriber| subscriber.retain(f));
+        subscribers
+            .extract_if(.., |_, subscriber| {
+                subscriber.state.get() == SubscriberState::Dropped
+            })
+            .map(|(_, subscriber)| subscriber)
+            .collect()
+    }
+
+    fn retain(&mut self, f: &mut impl FnMut(&mut Callback) -> bool) -> bool {
+        match self.state.get() {
+            SubscriberState::Pending => true,
+            SubscriberState::Dropped => false,
+            SubscriberState::Active => {
+                let keep = f(&mut self.callback);
+                keep && self.state.get() != SubscriberState::Dropped
+            }
         }
     }
 }
@@ -202,14 +335,169 @@ impl std::fmt::Debug for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Global, TestApp};
+    use crate::{Global, TestAppContext};
+
+    fn nested_subscription(
+        insert: impl Fn(Box<dyn FnMut()>) -> Subscription,
+    ) -> (Subscription, Rc<Cell<usize>>) {
+        let calls = Rc::new(Cell::new(0));
+        let first = insert(Box::new({
+            let calls = calls.clone();
+            move || calls.set(calls.get() + 1)
+        }));
+        let second = insert(Box::new(move || {
+            let _keep_alive = &first;
+        }));
+        (second, calls)
+    }
+
+    #[test]
+    fn dropping_nested_subscription() {
+        let set = SubscriberSet::new();
+        let (second, capture) = nested_subscription(|callback| set.insert(1, callback));
+        drop(second);
+        assert_eq!(Rc::strong_count(&capture), 1);
+    }
+
+    #[test]
+    fn dropping_single_nested_subscription() {
+        let set = SingleSubscriberSet::new();
+        let (second, capture) = nested_subscription(|callback| set.insert(callback));
+        drop(second);
+        assert_eq!(Rc::strong_count(&capture), 1);
+    }
+
+    #[test]
+    fn backward_cancellation_releases_nested_subscription() {
+        let set = SubscriberSet::new();
+        let (second, capture) = nested_subscription(|callback| set.insert(1, callback));
+        let mut second = Some(second);
+        set.insert(1, Box::new(move || drop(second.take())))
+            .detach();
+        set.retain(&1, |callback| {
+            callback();
+            true
+        });
+        assert_eq!(capture.get(), 1);
+        assert_eq!(Rc::strong_count(&capture), 1);
+    }
+
+    #[test]
+    fn single_backward_cancellation_releases_nested_subscription() {
+        let set = SingleSubscriberSet::new();
+        let (second, capture) = nested_subscription(|callback| set.insert(callback));
+        let mut second = Some(second);
+        set.insert(Box::new(move || drop(second.take()))).detach();
+        set.retain(|callback| {
+            callback();
+            true
+        });
+        assert_eq!(capture.get(), 1);
+        assert_eq!(Rc::strong_count(&capture), 1);
+    }
+
+    #[test]
+    fn test_immediate_and_pending_insertions() {
+        let subscribers = SubscriberSet::new();
+        let first = subscribers.insert(1usize, 10);
+        let (second, activate_second) = subscribers.insert_pending(1, 20);
+        let mut visited = Vec::new();
+        subscribers.retain(&1, |callback| {
+            visited.push(*callback);
+            subscribers.insert(1, 30).detach();
+            true
+        });
+        assert_eq!(visited, [10]);
+        activate_second();
+        assert_eq!(
+            subscribers.remove(&1).into_iter().collect::<Vec<_>>(),
+            [10, 20, 30]
+        );
+        drop(first);
+        drop(second);
+
+        let (pending, _activate) = subscribers.insert_pending(1, 40);
+        assert_eq!(subscribers.remove(&1).into_iter().count(), 0);
+        drop(pending);
+    }
+
+    #[test]
+    fn test_single_immediate_and_pending_insertions() {
+        let subscribers = SingleSubscriberSet::new();
+        let first = subscribers.insert(10);
+        let (second, activate_second) = subscribers.insert_pending(20);
+        let mut visited = Vec::new();
+        subscribers.retain(|callback| {
+            visited.push(*callback);
+            subscribers.insert(30).detach();
+            true
+        });
+        assert_eq!(visited, [10]);
+        activate_second();
+        assert_eq!(
+            subscribers.remove().into_iter().collect::<Vec<_>>(),
+            [10, 20, 30]
+        );
+        drop(first);
+        drop(second);
+
+        let (pending, _activate) = subscribers.insert_pending(40);
+        assert_eq!(subscribers.remove().into_iter().count(), 0);
+        drop(pending);
+    }
+
+    #[test]
+    fn test_activation_after_drop_during_retain() {
+        let subscribers = SubscriberSet::new();
+        let (first, activate_first) = subscribers.insert_pending(1usize, 10);
+        let (second, activate_second) = subscribers.insert_pending(1, 20);
+        subscribers.retain(&1, |_| panic!("pending subscriber invoked"));
+        activate_first();
+        let mut second = Some((second, activate_second));
+        let mut visited = Vec::new();
+
+        subscribers.retain(&1, |callback| {
+            visited.push(*callback);
+            let (subscription, activate) = second.take().expect("only the first callback runs");
+            drop(subscription);
+            activate();
+            true
+        });
+
+        assert_eq!(visited, [10]);
+        assert_eq!(subscribers.remove(&1).into_iter().collect::<Vec<_>>(), [10]);
+        drop(first);
+    }
+
+    #[test]
+    fn test_single_activation_after_drop_during_retain() {
+        let subscribers = SingleSubscriberSet::new();
+        let (first, activate_first) = subscribers.insert_pending(10);
+        let (second, activate_second) = subscribers.insert_pending(20);
+        subscribers.retain(|_| panic!("pending subscriber invoked"));
+        activate_first();
+        let mut second = Some((second, activate_second));
+        let mut visited = Vec::new();
+
+        subscribers.retain(|callback| {
+            visited.push(*callback);
+            let (subscription, activate) = second.take().expect("only the first callback runs");
+            drop(subscription);
+            activate();
+            true
+        });
+
+        assert_eq!(visited, [10]);
+        assert_eq!(subscribers.remove().into_iter().collect::<Vec<_>>(), [10]);
+        drop(first);
+    }
 
     #[test]
     fn test_unsubscribe_during_callback_with_insert() {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let observer_a_count = Rc::new(Cell::new(0usize));
@@ -260,7 +548,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let observer_b_count = Rc::new(Cell::new(0usize));
@@ -300,7 +588,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let count = Rc::new(Cell::new(0usize));
@@ -329,7 +617,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let count = Rc::new(Cell::new(0usize));

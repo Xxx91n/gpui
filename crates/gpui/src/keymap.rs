@@ -5,7 +5,7 @@ pub use binding::*;
 pub use context::*;
 
 use crate::{Action, AsKeystroke, Keystroke, Unbind, is_no_action, is_unbind};
-use collections::{HashSet, TypeIdHashMap};
+use gpui_util::collections::{FxHashSet, TypeIdHashMap};
 use smallvec::SmallVec;
 
 /// An opaque identifier of which version of the keymap is currently active.
@@ -133,6 +133,20 @@ impl Keymap {
         })
     }
 
+    /// Returns bindings that dispatch this action in the given context, in registration order.
+    pub fn bindings_for_action_in_context<'a>(
+        &'a self,
+        action: &'a dyn Action,
+        context: &'a [KeyContext],
+    ) -> impl DoubleEndedIterator<Item = &'a KeyBinding> {
+        self.bindings_for_action(action).filter(move |binding| {
+            self.bindings_for_input(binding.keystrokes(), context)
+                .0
+                .first()
+                .is_some_and(|winner| winner.action().partial_eq(action))
+        })
+    }
+
     /// Returns all bindings that might match the input without checking context. The bindings
     /// returned in precedence order (reverse of the order they were added to the keymap).
     pub fn all_bindings_for_input(&self, input: &[Keystroke]) -> Vec<KeyBinding> {
@@ -199,10 +213,10 @@ impl Keymap {
         let mut pending_bindings = SmallVec::<[(BindingIndex, &KeyBinding); 1]>::new();
 
         for (ix, binding) in keymap_bindings {
-            let Some(depth) = self.binding_enabled(binding, context_stack) else {
+            let Some(pending) = binding.match_keystrokes(input) else {
                 continue;
             };
-            let Some(pending) = binding.match_keystrokes(input) else {
+            let Some(depth) = self.binding_enabled(binding, context_stack) else {
                 continue;
             };
 
@@ -253,7 +267,7 @@ impl Keymap {
             first_binding_index.get_or_insert(ix);
         }
 
-        let mut pending = HashSet::default();
+        let mut pending = FxHashSet::default();
         for (ix, binding) in pending_bindings.into_iter().rev() {
             if let Some(binding_ix) = first_binding_index
                 && binding_ix > ix
@@ -868,7 +882,11 @@ mod tests {
         fn assert_bindings(keymap: &Keymap, action: &dyn Action, expected: &[&str]) {
             let actual = keymap
                 .bindings_for_action(action)
-                .map(|binding| binding.keystrokes[0].inner().unparse())
+                .map(|binding| {
+                    binding.keystrokes[0]
+                        .inner()
+                        .unparse(crate::OperatingSystem::Mac)
+                })
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected, "{:?}", action);
         }
@@ -921,7 +939,11 @@ mod tests {
         fn assert_bindings(keymap: &Keymap, action: &dyn Action, expected: &[&str]) {
             let actual = keymap
                 .bindings_for_action(action)
-                .map(|binding| binding.keystrokes[0].inner().unparse())
+                .map(|binding| {
+                    binding.keystrokes[0]
+                        .inner()
+                        .unparse(crate::OperatingSystem::Mac)
+                })
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected, "{:?}", action);
         }
@@ -1124,7 +1146,7 @@ mod tests {
                     binding
                         .keystrokes()
                         .iter()
-                        .map(|keystroke| keystroke.inner().unparse())
+                        .map(|keystroke| keystroke.inner().unparse(crate::OperatingSystem::Mac))
                         .collect::<Vec<_>>()
                         .join(" "),
                     binding.action().name(),

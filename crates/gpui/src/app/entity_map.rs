@@ -1,7 +1,9 @@
-use crate::{App, AppContext, GpuiBorrow, VisualContext, Window, seal::Sealed};
+use crate::{App, AppContext, GpuiBorrow, Window, WindowContext, seal::Sealed};
 use anyhow::{Context as _, Result};
-use collections::FxHashSet;
 use derive_more::{Deref, DerefMut};
+#[cfg(any(test, gpui_leak_detection))]
+use gpui_util::collections::FxHashMap;
+use gpui_util::collections::FxHashSet;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use slotmap::{KeyData, SecondaryMap, SlotMap};
 use std::{
@@ -11,6 +13,7 @@ use std::{
     fmt::{self, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
+    mem,
     num::NonZeroU64,
     sync::{
         Arc, Weak,
@@ -21,8 +24,6 @@ use std::{
 
 use super::Context;
 use crate::util::atomic_incr_if_not_zero;
-#[cfg(any(test, gpui_leak_detection))]
-use collections::HashMap;
 
 slotmap::new_key_type! {
     /// A unique identifier for a entity across the application.
@@ -55,10 +56,32 @@ impl Display for EntityId {
 
 pub(crate) struct EntityMap {
     entities: SecondaryMap<EntityId, Box<dyn Any>>,
-    pub accessed_entities: RefCell<FxHashSet<EntityId>>,
+    accessed_entities: RefCell<AccessedEntities>,
     ref_counts: Arc<RwLock<EntityRefCounts>>,
     #[cfg(feature = "profiler")]
     names: SecondaryMap<EntityId, &'static str>,
+}
+
+/// The entities accessed during the current draw. An access is recorded only
+/// in the innermost open scope, or in `frame` outside any scope, and a scope's
+/// accesses are added to the one around it when it ends. Each scope therefore
+/// collects exactly what was accessed inside it, without copying what the
+/// draw accessed before it began, and `frame` ends up with every access.
+struct AccessedEntities {
+    /// Every entity accessed during the draw: the window subscribes to
+    /// exactly this set when the draw ends. Accesses outside any scope land
+    /// here directly, and a scope's accesses reach it when the outermost open
+    /// scope ends. It is the innermost set only while no scope is open, and
+    /// unlike a scope it is never ended.
+    frame: FxHashSet<EntityId>,
+    /// The scopes currently recording, innermost last.
+    scopes: Vec<FxHashSet<EntityId>>,
+}
+
+impl AccessedEntities {
+    fn innermost(&mut self) -> &mut FxHashSet<EntityId> {
+        self.scopes.last_mut().unwrap_or(&mut self.frame)
+    }
 }
 
 #[doc(hidden)]
@@ -74,26 +97,29 @@ pub(super) struct LeaseInner {
 }
 
 impl EntityMap {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             entities: SecondaryMap::new(),
             #[cfg(feature = "profiler")]
             names: SecondaryMap::new(),
-            accessed_entities: RefCell::new(FxHashSet::default()),
+            accessed_entities: RefCell::new(AccessedEntities {
+                frame: FxHashSet::default(),
+                scopes: Vec::new(),
+            }),
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
                 counts: SlotMap::with_key(),
                 dropped_entity_ids: Vec::new(),
                 #[cfg(any(test, gpui_leak_detection))]
                 leak_detector: LeakDetector {
                     next_handle_id: 0,
-                    entity_handles: HashMap::default(),
+                    entity_handles: FxHashMap::default(),
                 },
             })),
         }
     }
 
     #[doc(hidden)]
-    pub fn ref_counts_drop_handle(&self) -> Arc<RwLock<EntityRefCounts>> {
+    pub(super) fn ref_counts_drop_handle(&self) -> Arc<RwLock<EntityRefCounts>> {
         self.ref_counts.clone()
     }
 
@@ -103,7 +129,7 @@ impl EntityMap {
     /// [`assert_no_new_leaks`](Self::assert_no_new_leaks) to verify that no
     /// entities created after the snapshot are still alive.
     #[cfg(any(test, gpui_leak_detection))]
-    pub fn leak_detector_snapshot(&self) -> LeakDetectorSnapshot {
+    pub(super) fn leak_detector_snapshot(&self) -> LeakDetectorSnapshot {
         self.ref_counts.read().leak_detector.snapshot()
     }
 
@@ -111,7 +137,7 @@ impl EntityMap {
     ///
     /// See [`LeakDetector::assert_no_new_leaks`] for details.
     #[cfg(any(test, gpui_leak_detection))]
-    pub fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
+    pub(super) fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
         self.ref_counts
             .read()
             .leak_detector
@@ -119,18 +145,20 @@ impl EntityMap {
     }
 
     /// Reserve a slot for an entity, which you can subsequently use with `insert`.
-    pub fn reserve<T: 'static>(&self) -> Slot<T> {
+    pub(super) fn reserve<T: 'static>(&self) -> Slot<T> {
         let id = self.ref_counts.write().counts.insert(1.into());
         Slot(Entity::new(id, Arc::downgrade(&self.ref_counts)))
     }
 
     /// Insert an entity into a slot obtained by calling `reserve`.
-    pub fn insert<T>(&mut self, slot: Slot<T>, entity: T) -> Entity<T>
+    pub(super) fn insert<T>(&mut self, slot: Slot<T>, entity: T) -> Entity<T>
     where
         T: 'static,
     {
-        let mut accessed_entities = self.accessed_entities.get_mut();
-        accessed_entities.insert(slot.entity_id);
+        self.accessed_entities
+            .get_mut()
+            .innermost()
+            .insert(slot.entity_id);
 
         let handle = slot.0;
         #[cfg(feature = "profiler")]
@@ -141,13 +169,13 @@ impl EntityMap {
 
     /// The type an entity was created as, for profiler readouts.
     #[cfg(feature = "profiler")]
-    pub fn name(&self, id: EntityId) -> &'static str {
+    pub(crate) fn name(&self, id: EntityId) -> &'static str {
         self.names.get(id).copied().unwrap_or("?")
     }
 
     /// Move an entity to the stack.
     #[track_caller]
-    pub fn lease<T>(&mut self, pointer: &Entity<T>) -> Lease<T> {
+    pub(super) fn lease<T>(&mut self, pointer: &Entity<T>) -> Lease<T> {
         Lease {
             inner: self.lease_erased(pointer, type_name::<T>()),
             id: pointer.entity_id,
@@ -156,12 +184,12 @@ impl EntityMap {
     }
 
     /// Returns an entity after moving it to the stack.
-    pub fn end_lease<T>(&mut self, lease: Lease<T>) {
+    pub(super) fn end_lease<T>(&mut self, lease: Lease<T>) {
         self.end_lease_erased(lease.id, lease.inner);
     }
 
     #[inline(always)]
-    pub fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
+    pub(super) fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
         self.assert_valid_context(entity);
         self.read_inner(entity.entity_id)
             .and_then(|entity| entity.downcast_ref())
@@ -189,20 +217,64 @@ impl EntityMap {
         );
     }
 
-    pub fn extend_accessed(&mut self, entities: &FxHashSet<EntityId>) {
+    /// Records entities accessed by a reused draw. Entities released since it
+    /// recorded them are skipped, because the window would otherwise subscribe
+    /// to them again after `App` has cleaned up their subscriptions, and
+    /// nothing would clean those up.
+    pub(super) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
+        let ref_counts = self.ref_counts.read();
+        self.accessed_entities.get_mut().innermost().extend(
+            entities
+                .into_iter()
+                .filter(|entity_id| ref_counts.counts.contains_key(*entity_id)),
+        );
+    }
+
+    /// Clears the accessed entities and ends any scope left open.
+    pub(super) fn clear_accessed(&mut self) {
+        let accessed_entities = self.accessed_entities.get_mut();
+        accessed_entities.scopes.clear();
+        accessed_entities.frame.clear();
+    }
+
+    pub(super) fn push_access_scope(&mut self) {
         self.accessed_entities
             .get_mut()
-            .extend(entities.iter().copied());
+            .scopes
+            .push(FxHashSet::default());
     }
 
-    pub fn clear_accessed(&mut self) {
-        self.accessed_entities.get_mut().clear();
+    /// Ends the innermost scope, adds its accessed entities to the scope
+    /// around it, and returns them.
+    pub(super) fn pop_access_scope(&mut self) -> FxHashSet<EntityId> {
+        let accessed_entities = self.accessed_entities.get_mut();
+        let Some(scope) = accessed_entities.scopes.pop() else {
+            debug_assert!(false, "popped an access scope that wasn't pushed");
+            return FxHashSet::default();
+        };
+        accessed_entities.innermost().extend(scope.iter().copied());
+        scope
     }
 
-    pub fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
-        let mut ref_counts = &mut *self.ref_counts.write();
+    /// Takes every entity accessed during the draw, to be handed back with
+    /// [`Self::restore_accessed`].
+    pub(super) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
+        let accessed_entities = self.accessed_entities.get_mut();
+        debug_assert!(
+            accessed_entities.scopes.is_empty(),
+            "access scope left open"
+        );
+        mem::take(&mut accessed_entities.frame)
+    }
+
+    pub(super) fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
+        self.accessed_entities.get_mut().frame = entities;
+    }
+
+    pub(super) fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
+        let ref_counts = &mut *self.ref_counts.write();
         let dropped_entity_ids = ref_counts.dropped_entity_ids.drain(..);
-        let mut accessed_entities = self.accessed_entities.get_mut();
+        let accessed_entities = self.accessed_entities.get_mut();
 
         dropped_entity_ids
             .filter_map(|entity_id| {
@@ -212,7 +284,10 @@ impl EntityMap {
                     0,
                     "dropped an entity that was referenced"
                 );
-                accessed_entities.remove(&entity_id);
+                accessed_entities.frame.remove(&entity_id);
+                for scope in &mut accessed_entities.scopes {
+                    scope.remove(&entity_id);
+                }
                 // If the EntityId was allocated with `Context::reserve`,
                 // the entity may not have been inserted.
                 Some((entity_id, self.entities.remove(entity_id)?))
@@ -222,14 +297,19 @@ impl EntityMap {
 
     #[inline(never)]
     fn read_inner(&self, entity_id: EntityId) -> Option<&dyn Any> {
-        let mut accessed_entities = self.accessed_entities.borrow_mut();
-        accessed_entities.insert(entity_id);
+        self.accessed_entities
+            .borrow_mut()
+            .innermost()
+            .insert(entity_id);
         self.entities.get(entity_id).map(Box::as_ref)
     }
 
     #[inline(never)]
     fn lease_inner(&mut self, entity_id: EntityId) -> Option<Box<dyn Any>> {
-        self.accessed_entities.get_mut().insert(entity_id);
+        self.accessed_entities
+            .get_mut()
+            .innermost()
+            .insert(entity_id);
         self.entities.remove(entity_id)
     }
 
@@ -244,8 +324,8 @@ fn double_lease_panic(operation: &str, entity_type: &str) -> ! {
     panic!("cannot {operation} {entity_type} while it is already being updated")
 }
 
-pub(crate) struct Lease<T> {
-    pub id: EntityId,
+pub(super) struct Lease<T> {
+    pub(super) id: EntityId,
     inner: LeaseInner,
     entity_type: PhantomData<T>,
 }
@@ -506,6 +586,7 @@ impl<T: 'static> Entity<T> {
 
     /// Updates the entity referenced by this handle with the given function.
     #[inline]
+    #[track_caller]
     pub fn update<R, C: AppContext>(
         &self,
         cx: &mut C,
@@ -514,13 +595,22 @@ impl<T: 'static> Entity<T> {
         cx.update_entity(self, update)
     }
 
-    /// Updates the entity referenced by this handle with the given function.
+    /// Borrows the entity mutably until the guard is dropped, then notifies observers.
+    /// Requires direct access to an [`App`]. For scoped contexts such as
+    /// [`crate::AsyncApp`], use [`Self::update`] or borrow inside [`AppContext::update_app`].
+    ///
+    /// ```compile_fail,E0277
+    /// fn borrow<T: 'static>(entity: &gpui::Entity<T>, cx: &mut gpui::AsyncApp) {
+    ///     let _guard = entity.as_mut(cx);
+    /// }
+    /// ```
     #[inline]
-    pub fn as_mut<'a, C: AppContext>(&self, cx: &'a mut C) -> GpuiBorrow<'a, T> {
-        cx.as_mut(self)
+    pub fn as_mut<'a, C: std::borrow::BorrowMut<App>>(&self, cx: &'a mut C) -> GpuiBorrow<'a, T> {
+        GpuiBorrow::new(self, cx.borrow_mut())
     }
 
     /// Updates the entity referenced by this handle with the given function.
+    #[track_caller]
     pub fn write<C: AppContext>(&self, cx: &mut C, value: T) {
         self.update(cx, |entity, cx| {
             *entity = value;
@@ -528,11 +618,10 @@ impl<T: 'static> Entity<T> {
         })
     }
 
-    /// Updates the entity referenced by this handle with the given function if
-    /// the referenced entity still exists, within a visual context that has a window.
-    /// Returns an error if the window has been closed.
+    /// Updates this entity with its window, as resolved by
+    /// [`WindowContext::update_window_entity`].
     #[inline]
-    pub fn update_in<R, C: VisualContext>(
+    pub fn update_in<R, C: WindowContext>(
         &self,
         cx: &mut C,
         update: impl FnOnce(&mut T, &mut Window, &mut Context<T>) -> R,
@@ -812,6 +901,7 @@ impl<T: 'static> WeakEntity<T> {
     /// the referenced entity still exists. Returns an error if the entity has
     /// been released.
     #[inline(always)]
+    #[track_caller]
     pub fn update<C, R>(
         &self,
         cx: &mut C,
@@ -824,9 +914,8 @@ impl<T: 'static> WeakEntity<T> {
         Ok(cx.update_entity(&entity, update))
     }
 
-    /// Updates the entity referenced by this handle with the given function if
-    /// the referenced entity still exists, within a visual context that has a window.
-    /// Returns an error if the entity has been released.
+    /// Updates the entity with its current window. Returns an error if the entity
+    /// was released or its window is unavailable.
     #[inline(always)]
     pub fn update_in<C, R>(
         &self,
@@ -970,9 +1059,9 @@ pub(crate) struct HandleId {
 /// - When a handle is dropped, `handle_released` removes it from tracking.
 /// - `assert_released` verifies that no handles remain for a given entity.
 #[cfg(any(test, gpui_leak_detection))]
-pub(crate) struct LeakDetector {
+struct LeakDetector {
     next_handle_id: u64,
-    entity_handles: HashMap<EntityId, EntityLeakData>,
+    entity_handles: FxHashMap<EntityId, EntityLeakData>,
 }
 
 /// A snapshot of the set of alive entities at a point in time.
@@ -984,12 +1073,12 @@ pub(crate) struct LeakDetector {
 #[derive(Default)]
 pub struct LeakDetectorSnapshot {
     #[cfg(any(test, gpui_leak_detection))]
-    entity_ids: collections::HashSet<EntityId>,
+    entity_ids: FxHashSet<EntityId>,
 }
 
 #[cfg(any(test, gpui_leak_detection))]
 struct EntityLeakData {
-    handles: HashMap<HandleId, Option<backtrace::Backtrace>>,
+    handles: FxHashMap<HandleId, Option<backtrace::Backtrace>>,
     type_name: &'static str,
 }
 
@@ -1001,18 +1090,14 @@ impl LeakDetector {
     /// the handle is dropped. If `LEAK_BACKTRACE` is set, captures a backtrace
     /// at the allocation site.
     #[track_caller]
-    pub fn handle_created(
-        &mut self,
-        entity_id: EntityId,
-        type_name: Option<&'static str>,
-    ) -> HandleId {
+    fn handle_created(&mut self, entity_id: EntityId, type_name: Option<&'static str>) -> HandleId {
         let id = gpui_util::post_inc(&mut self.next_handle_id);
         let handle_id = HandleId { id };
         let handles = self
             .entity_handles
             .entry(entity_id)
             .or_insert_with(|| EntityLeakData {
-                handles: HashMap::default(),
+                handles: FxHashMap::default(),
                 type_name: type_name.unwrap_or("<unknown>"),
             });
         handles.handles.insert(
@@ -1026,7 +1111,7 @@ impl LeakDetector {
     ///
     /// This removes the handle from tracking. The `handle_id` should be the same
     /// one returned by `handle_created` when the handle was allocated.
-    pub fn handle_released(&mut self, entity_id: EntityId, handle_id: HandleId) {
+    fn handle_released(&mut self, entity_id: EntityId, handle_id: HandleId) {
         if let std::collections::hash_map::Entry::Occupied(mut data) =
             self.entity_handles.entry(entity_id)
         {
@@ -1044,7 +1129,7 @@ impl LeakDetector {
     /// Panics if any handles to the entity are still alive. The panic message
     /// includes backtraces for each leaked handle if `LEAK_BACKTRACE` is set,
     /// otherwise it suggests setting the environment variable to get more info.
-    pub fn assert_released(&mut self, entity_id: EntityId) {
+    fn assert_released(&mut self, entity_id: EntityId) {
         use std::fmt::Write as _;
 
         if let Some(data) = self.entity_handles.remove(&entity_id) {
@@ -1071,7 +1156,7 @@ impl LeakDetector {
     /// The returned [`LeakDetectorSnapshot`] can later be passed to
     /// [`assert_no_new_leaks`](Self::assert_no_new_leaks) to verify that no
     /// entities created after the snapshot are still alive.
-    pub fn snapshot(&self) -> LeakDetectorSnapshot {
+    fn snapshot(&self) -> LeakDetectorSnapshot {
         LeakDetectorSnapshot {
             entity_ids: self.entity_handles.keys().copied().collect(),
         }
@@ -1088,7 +1173,7 @@ impl LeakDetector {
     /// Panics if any new entity handles exist. The panic message lists every
     /// leaked entity with its type name, and includes allocation-site backtraces
     /// when `LEAK_BACKTRACE` is set.
-    pub fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
+    fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
         use std::fmt::Write as _;
 
         let mut out = String::new();
@@ -1199,17 +1284,10 @@ impl fmt::Debug for BacktraceFormatter {
                 && let Some(filename) = name.as_str()
             {
                 match filename {
-                    "test::run_test_in_process"
-                    | "scheduler::executor::spawn_local_with_source_location::impl$1::poll<core::pin::Pin<alloc::boxed::Box<dyn$<core::future::future::Future<assoc$<Output,enum2$<core::result::Result<workspace::OpenResult,anyhow::Error> > > > >,alloc::alloc::Global> > >" => {
-                        strip = true
-                    }
+                    "test::run_test_in_process" => break,
                     "gpui::app::entity_map::LeakDetector::handle_created" => {
                         strip = false;
                         continue;
-                    }
-                    "zed::main" => {
-                        strip = true;
-                        f.frame().backtrace_frame(frame)?;
                     }
                     _ => {}
                 }
@@ -1226,10 +1304,43 @@ impl fmt::Debug for BacktraceFormatter {
 
 #[cfg(test)]
 mod test {
-    use crate::EntityMap;
+    use super::EntityMap;
+    use gpui_util::collections::FxHashSet;
 
     struct TestEntity {
         pub i: i32,
+    }
+
+    #[test]
+    fn test_accessed_entity_scopes() {
+        let mut entity_map = EntityMap::new();
+        let slot = entity_map.reserve::<TestEntity>();
+        let first = entity_map.insert(slot, TestEntity { i: 1 });
+        let slot = entity_map.reserve::<TestEntity>();
+        let second = entity_map.insert(slot, TestEntity { i: 2 });
+        entity_map.clear_accessed();
+
+        entity_map.read(&first);
+        entity_map.push_access_scope();
+        entity_map.read(&first);
+        entity_map.push_access_scope();
+        entity_map.read(&second);
+        let inner = entity_map.pop_access_scope();
+        let outer = entity_map.pop_access_scope();
+
+        assert_eq!(inner, FxHashSet::from_iter([second.entity_id()]));
+        let both = FxHashSet::from_iter([first.entity_id(), second.entity_id()]);
+        assert_eq!(outer, both);
+        assert_eq!(entity_map.take_accessed(), both);
+
+        drop(second);
+        entity_map.take_dropped();
+        entity_map.extend_accessed(both);
+        assert_eq!(
+            entity_map.take_accessed(),
+            FxHashSet::from_iter([first.entity_id()]),
+            "a released entity shouldn't be recorded again"
+        );
     }
 
     #[test]

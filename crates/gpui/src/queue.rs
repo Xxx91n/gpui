@@ -1,3 +1,8 @@
+//! Provides a thread-safe queue with weighted random selection between priorities.
+//!
+//! Items within each priority are received in FIFO order. Receivers can be cloned
+//! to share work, and queued items remain available after the sender is dropped.
+
 use std::{
     collections::VecDeque,
     fmt,
@@ -71,6 +76,7 @@ impl<T> PriorityQueueState<T> {
 
     fn push(queues: &mut PriorityQueues<T>, priority: Priority, item: T) {
         match priority {
+            #[allow(deprecated)]
             Priority::RealtimeAudio => unreachable!(
                 "Realtime audio priority runs on a dedicated thread and is never queued"
             ),
@@ -135,6 +141,12 @@ impl<T> PriorityQueueState<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Wait {
+    Blocking,
+    NonBlocking,
+}
+
 #[doc(hidden)]
 pub struct PriorityQueueSender<T> {
     state: Arc<PriorityQueueState<T>>,
@@ -145,11 +157,29 @@ impl<T> PriorityQueueSender<T> {
         Self { state }
     }
 
+    /// Enqueues an item at the given priority, waiting for the queue lock if necessary.
+    ///
+    /// # Errors
+    ///
+    /// Returns the item in a [`SendError<T>`] if all receivers have been dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `priority` is [`Priority::RealtimeAudio`] and a receiver still exists.
     pub fn send(&self, priority: Priority, item: T) -> Result<(), SendError<T>> {
         self.state.send(priority, item)?;
         Ok(())
     }
 
+    /// Enqueues an item at the given priority, spinning until the queue lock is acquired.
+    ///
+    /// # Errors
+    ///
+    /// Returns the item in a [`SendError<T>`] if all receivers have been dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `priority` is [`Priority::RealtimeAudio`] and a receiver still exists.
     pub fn spin_send(&self, priority: Priority, item: T) -> Result<(), SendError<T>> {
         self.state.spin_send(priority, item)?;
         Ok(())
@@ -214,6 +244,17 @@ pub struct RecvError;
 
 #[allow(dead_code)]
 impl<T> PriorityQueueReceiver<T> {
+    /// Creates an empty priority queue and returns its sender and receiver.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use gpui::{Priority, queue::PriorityQueueReceiver};
+    ///
+    /// let (sender, mut receiver) = PriorityQueueReceiver::new();
+    /// sender.send(Priority::Medium, 42).unwrap();
+    /// assert_eq!(receiver.pop().unwrap(), 42);
+    /// ```
     pub fn new() -> (PriorityQueueSender<T>, Self) {
         let state = PriorityQueueState {
             queues: Mutex::new(PriorityQueues {
@@ -268,9 +309,17 @@ impl<T> PriorityQueueReceiver<T> {
     ///
     /// If the sender was dropped
     pub fn try_pop(&mut self) -> Result<Option<T>, RecvError> {
-        self.pop_inner(false)
+        self.pop_inner(Wait::NonBlocking)
     }
 
+    /// Pops an item if available, spinning until the queue lock is acquired.
+    ///
+    /// Returns `Ok(None)` if the queue is empty and the sender still exists.
+    /// Does not wait for new items to arrive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecvError`] if the queue is empty and the sender has been dropped.
     pub fn spin_try_pop(&mut self) -> Result<Option<T>, RecvError> {
         use Priority as P;
 
@@ -312,13 +361,13 @@ impl<T> PriorityQueueReceiver<T> {
     /// Pops an element from the priority queue blocking if necessary.
     ///
     /// This method is best suited if you only intend to pop one element, for better performance
-    /// on large queues see [`Self::iter``]
+    /// on large queues see [`Self::iter`].
     ///
     /// # Errors
     ///
     /// If the sender was dropped
     pub fn pop(&mut self) -> Result<T, RecvError> {
-        self.pop_inner(true).map(|e| e.unwrap())
+        self.pop_inner(Wait::Blocking).map(|e| e.unwrap())
     }
 
     /// Returns an iterator over the elements of the queue
@@ -339,16 +388,17 @@ impl<T> PriorityQueueReceiver<T> {
     #[inline(always)]
     // algorithm is the loaded die from biased coin from
     // https://www.keithschwarz.com/darts-dice-coins/
-    fn pop_inner(&mut self, block: bool) -> Result<Option<T>, RecvError> {
+    fn pop_inner(&mut self, wait: Wait) -> Result<Option<T>, RecvError> {
         use Priority as P;
 
-        let mut queues = if !block {
-            let Some(queues) = self.state.try_recv()? else {
-                return Ok(None);
-            };
-            queues
-        } else {
-            self.state.recv()?
+        let mut queues = match wait {
+            Wait::NonBlocking => {
+                let Some(queues) = self.state.try_recv()? else {
+                    return Ok(None);
+                };
+                queues
+            }
+            Wait::Blocking => self.state.recv()?,
         };
 
         let high = P::High.weight() * !queues.high_priority.is_empty() as u32;
@@ -425,28 +475,37 @@ impl<T> FusedIterator for TryIter<T> {}
 
 #[cfg(test)]
 mod tests {
-    use collections::HashSet;
+    use gpui_util::collections::FxHashSet;
 
     use super::*;
 
     #[test]
     fn blocked_receivers_end_when_the_sender_drops() {
         let (sender, receiver) = PriorityQueueReceiver::<u32>::new();
+        let (item_sender, item_receiver) = std::sync::mpsc::channel();
         let (done_sender, done_receiver) = std::sync::mpsc::channel();
         let workers = (0..2)
             .map(|_| {
                 let receiver = receiver.clone();
+                let item_sender = item_sender.clone();
                 let done_sender = done_sender.clone();
                 std::thread::spawn(move || {
-                    let received: Vec<u32> = receiver.iter().collect();
+                    let received: Vec<u32> = receiver
+                        .iter()
+                        .inspect(|item| item_sender.send(*item).unwrap())
+                        .collect();
                     done_sender.send(received).ok();
                 })
             })
             .collect::<Vec<_>>();
         drop(receiver);
 
-        sender.send(Priority::Medium, 7).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Once the queue is empty, a receiver still takes the next item, so
+        // receivers keep waiting while the sender is alive.
+        for item in [7, 8] {
+            sender.send(Priority::Medium, item).unwrap();
+            assert_eq!(item_receiver.recv().unwrap(), item);
+        }
         assert!(
             done_receiver.try_recv().is_err(),
             "receivers keep waiting while the sender is alive"
@@ -461,7 +520,8 @@ mod tests {
                     .expect("a waiting receiver should end once the sender is dropped"),
             );
         }
-        assert_eq!(received, [7]);
+        received.sort_unstable();
+        assert_eq!(received, [7, 8]);
         for worker in workers {
             worker.join().expect("worker should exit cleanly");
         }
@@ -469,7 +529,7 @@ mod tests {
 
     #[test]
     fn all_tasks_get_yielded() {
-        let (tx, mut rx) = PriorityQueueReceiver::new();
+        let (tx, rx) = PriorityQueueReceiver::new();
         tx.send(Priority::Medium, 20).unwrap();
         tx.send(Priority::High, 30).unwrap();
         tx.send(Priority::Low, 10).unwrap();
@@ -479,8 +539,8 @@ mod tests {
         drop(tx);
 
         assert_eq!(
-            rx.iter().collect::<HashSet<_>>(),
-            [30, 31, 20, 21, 10].into_iter().collect::<HashSet<_>>()
+            rx.iter().collect::<FxHashSet<_>>(),
+            [30, 31, 20, 21, 10].into_iter().collect::<FxHashSet<_>>()
         )
     }
 

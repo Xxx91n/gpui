@@ -1,6 +1,6 @@
 # gpui
 
-[Sonora](https://github.com/sonorahq/sonora)'s fork of [GPUI](https://github.com/zed-industries/zed),
+[Sonora](https://github.com/sonorahq/sonora)'s fork of [GPUI](https://github.com/zed-industries/gpui),
 the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Metal and DirectX.
 
 ## What the fork adds
@@ -24,7 +24,9 @@ the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Met
   - Fractional values for smooth spring animations
 
 - **Pixel snapping**
-  - `Window::with_pixel_snapping` keeps a subtree off the pixel grid
+  - Edges an animation moves through layout stay off the pixel grid until they settle, and land
+    on it once they stop, with their text kept hinted
+  - `Styled::pixel_snap` and `Window::with_pixel_snapping` keep a subtree off the pixel grid
 
 - **Text**
   - `Styled::letter_spacing`, like CSS `letter-spacing`, in ems
@@ -33,6 +35,11 @@ the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Met
   - Weight-aware font fallback
   - Colour emoji detection and rendering
   - ClearType text inside layers on Windows and wgpu
+
+- **Cached views**
+  - `ViewElement::movable` replays a scrolled row at its new place instead of rendering it
+  - `ViewElement::island` draws a notified view alone inside the cached views around it
+  - `ViewElement::stale` renders a cached view its owner knows has changed
 
 - **Memory**
   - Offscreen targets allocated on first use and freed when idle
@@ -50,6 +57,14 @@ the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Met
   - `GPUI_SHOW_REPAINTS=1` highlights what each frame redraws
   - `GPUI_LOG_NOTIFIES=1` logs notifies and re-renders
 
+## Following upstream
+
+The fork's code sits in files of its own wherever it can, such as `window/effects.rs`,
+`window/snapping.rs`, `window/movable.rs`, `window/island.rs`, `window/zoom.rs` and
+`scene/effects.rs` in `crates/gpui/src`, and upstream's files hold only the calls into them. A
+sync merges a `vendor` branch that carries upstream's own files with one commit for each upstream
+commit, so conflicts stay small.
+
 ## Licence
 
-Apache-2.0, inherited from Zed. See `LICENSE` and `NOTICE`.
+Apache-2.0, inherited from Zed. See `LICENSE-APACHE` and `NOTICE`.

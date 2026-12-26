@@ -27,22 +27,20 @@ impl<'a> TryFrom<&'a str> for KeyContext {
 }
 
 impl KeyContext {
-    /// Initialize a new [`KeyContext`] that contains an `os` key set to either `macos`, `linux`, `windows` or `unknown`.
-    pub fn new_with_defaults() -> Self {
+    /// Initializes a key context with the supplied host operating system.
+    pub fn new_with_defaults(os: crate::OperatingSystem) -> Self {
         let mut context = Self::default();
-        #[cfg(target_os = "macos")]
-        context.set("os", "macos");
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        context.set("os", "linux");
-        #[cfg(target_os = "windows")]
-        context.set("os", "windows");
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "windows"
-        )))]
-        context.set("os", "unknown");
+        context.set(
+            "os",
+            match os {
+                crate::OperatingSystem::Mac => "macos",
+                crate::OperatingSystem::Linux | crate::OperatingSystem::FreeBsd => "linux",
+                crate::OperatingSystem::Windows => "windows",
+                crate::OperatingSystem::Ios => "ios",
+                crate::OperatingSystem::Android => "android",
+                crate::OperatingSystem::Unknown => "unknown",
+            },
+        );
         context
     }
 
@@ -78,6 +76,12 @@ impl KeyContext {
             .chars()
             .take_while(|c| is_identifier_char(*c))
             .collect::<String>();
+        // Without a key nothing is consumed, and the rest would be parsed again forever.
+        if key.is_empty()
+            && let Some(next) = source.chars().next()
+        {
+            anyhow::bail!("unexpected character '{next:?}'");
+        }
         source = skip_whitespace(&source[key.len()..]);
         if let Some(suffix) = source.strip_prefix('=') {
             source = skip_whitespace(suffix);
@@ -205,7 +209,12 @@ impl fmt::Display for KeyBindingContextPredicate {
             Self::Descendant(parent, child) => write!(f, "{parent} > {child}"),
             Self::Not(pred) => match pred.as_ref() {
                 Self::Identifier(name) => write!(f, "!{name}"),
-                _ => write!(f, "!({pred})"),
+                Self::Equal(..)
+                | Self::NotEqual(..)
+                | Self::Descendant(..)
+                | Self::Not(_)
+                | Self::And(..)
+                | Self::Or(..) => write!(f, "!({pred})"),
             },
             Self::And(..) => self.fmt_joined(f, " && ", LogicalOperator::And, |node| {
                 matches!(node, Self::Or(..))
@@ -268,7 +277,6 @@ impl KeyBindingContextPredicate {
     }
 
     /// Eval a predicate against a set of contexts, arranged from lowest to highest.
-    #[allow(unused)]
     pub fn eval(&self, contexts: &[KeyContext]) -> bool {
         self.eval_inner(contexts, contexts)
     }
@@ -517,7 +525,6 @@ mod tests {
     use core::slice;
 
     use super::*;
-    use crate as gpui;
     use KeyBindingContextPredicate::*;
 
     #[test]
@@ -548,6 +555,19 @@ mod tests {
             expected
         );
         assert_eq!(KeyContext::parse(" baz foo = bar").unwrap(), expected);
+    }
+
+    #[test]
+    fn test_parse_context_rejects_unexpected_characters() {
+        for source in [
+            "Editor.main",
+            "Editor > Pane",
+            "extension=c++",
+            "!Editor",
+            "= visible",
+        ] {
+            assert!(KeyContext::parse(source).is_err(), "parsed {source:?}");
+        }
     }
 
     #[test]

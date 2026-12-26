@@ -1,6 +1,6 @@
 use crate::{App, EntityId, SharedString, SharedUri, Task};
-use collections::FxHashSet;
 use futures::{Future, TryFutureExt};
+use gpui_util::collections::{FxBuildHasher, FxHashSet};
 
 use std::cell::RefCell;
 use std::fmt::Debug;
@@ -52,6 +52,14 @@ impl<T: Clone + Send + 'static> CachedLoad<T> {
         match &*self.state.borrow() {
             CachedLoadState::Loading(_) => None,
             CachedLoadState::Loaded(result) => Some(result.clone()),
+        }
+    }
+
+    /// Takes the views waiting for this load, for a caller that is about to drop it.
+    pub(crate) fn take_waiting_views(&self) -> FxHashSet<EntityId> {
+        match &mut *self.state.borrow_mut() {
+            CachedLoadState::Loading(views) => mem::take(views),
+            CachedLoadState::Loaded(_) => FxHashSet::default(),
         }
     }
 
@@ -137,13 +145,13 @@ where
 
 /// Use a quick, non-cryptographically secure hash function to get an identifier from data
 pub fn hash<T: Hash>(data: &T) -> u64 {
-    collections::FxBuildHasher.hash_one(data)
+    FxBuildHasher.hash_one(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppContext, TestAppContext};
+    use crate::{AppContext, TestAppContext, TestBackgroundExecutorExt as _};
     use futures::channel::oneshot;
     use std::{
         cell::Cell,
@@ -276,7 +284,7 @@ mod tests {
         assert_eq!(cx.update(|cx| cx.fetch_asset::<TestAsset>(&source)), None);
         assert!(sender.send(Ok(1)).is_ok());
         while source.completion_count.load(Ordering::SeqCst) == 0 {
-            assert!(cx.background_executor.tick());
+            assert!(cx.background_executor().tick());
         }
         assert_eq!(cx.update(|cx| cx.fetch_asset::<TestAsset>(&source)), None);
 
@@ -294,6 +302,51 @@ mod tests {
             Some(Ok(2))
         );
         assert_eq!(source.load_count(), 2);
+    }
+
+    #[gpui::test]
+    fn removing_pending_asset_notifies_waiting_views(cx: &mut TestAppContext) {
+        let (_sender, receiver) = oneshot::channel();
+        let source = TestAssetSource::new(4, [receiver]);
+        let notification_count = Rc::new(Cell::new(0));
+        let _view = cx.update(|cx| {
+            let view = cx.new(|_| ());
+            cx.observe(&view, {
+                let notification_count = notification_count.clone();
+                move |_, _| notification_count.set(notification_count.get() + 1)
+            })
+            .detach();
+            let load = cx.asset_entry::<TestAsset>(&source);
+            assert_eq!(load.use_by(view.entity_id()), None);
+            view
+        });
+
+        cx.update(|cx| cx.remove_asset::<TestAsset>(&source));
+        assert_eq!(notification_count.get(), 1);
+    }
+
+    #[gpui::test]
+    fn load_landing_after_its_view_is_dropped_leaves_no_invalidator_entry(cx: &mut TestAppContext) {
+        let (sender, receiver) = oneshot::channel();
+        let source = TestAssetSource::new(5, [receiver]);
+        let view = cx.update(|cx| cx.new(|_| ()));
+        let view_id = view.entity_id();
+        let weak_view = view.downgrade();
+        assert_eq!(
+            cx.update(|cx| cx.asset_entry::<TestAsset>(&source).use_by(view_id)),
+            None
+        );
+
+        drop(view);
+        // The flush at the end of an update releases the dropped view.
+        cx.update(|_| {});
+        assert!(weak_view.upgrade().is_none());
+        assert!(!cx.update(|cx| cx.has_window_invalidator_entry(view_id)));
+
+        assert!(sender.send(Ok(42)).is_ok());
+        cx.run_until_parked();
+
+        assert!(!cx.update(|cx| cx.has_window_invalidator_entry(view_id)));
     }
 
     struct TestAsset;

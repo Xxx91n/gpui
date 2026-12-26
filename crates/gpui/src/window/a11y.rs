@@ -1,6 +1,8 @@
 //! Accessibility support, provided by [AccessKit][accesskit].
 //!
-//! There are user-facing guide-level docs [here](crate::_accessibility).
+//! For a guide to making your app accessible, see the
+//! [Accessibility chapter](https://gpui.rs/docs/app/accessibility/) of the GPUI
+//! documentation.
 //!
 //! ## Architecture
 //!
@@ -98,15 +100,24 @@
 //!
 //! [`NodeId`]: accesskit::NodeId
 
-use crate::*;
-
 pub(crate) mod debug;
+mod replay;
+mod root_bounds;
 
+pub(crate) use replay::A11yRecording;
+use replay::{A11yCall, SharedActionListener};
+
+#[cfg(debug_assertions)]
+use crate::EntityId;
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
+#[cfg(doc)]
+use crate::{Drawable, Element, GlobalElementId, Interactivity, StatefulInteractiveElement, div};
 use accesskit::{Action, NodeId, TreeUpdate};
-use collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -114,6 +125,16 @@ use std::sync::{
 
 /// The fixed AccessKit node ID used for the root of every window's a11y tree.
 pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
+
+/// Where something at logical `bounds` stands in device pixels, as AccessKit takes it.
+fn device_rect(bounds: Bounds<Pixels>, scale: f32) -> accesskit::Rect {
+    accesskit::Rect {
+        x0: f64::from(bounds.left().0 * scale),
+        y0: f64::from(bounds.top().0 * scale),
+        x1: f64::from(bounds.right().0 * scale),
+        y1: f64::from(bounds.bottom().0 * scale),
+    }
+}
 
 /// A listener for an accessibility action on a specific node.
 pub(crate) type A11yActionListener =
@@ -147,8 +168,12 @@ pub(crate) struct A11y {
     active_this_frame: bool,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
+    transaction_depth: usize,
+    undo_log: Vec<A11yUndo>,
+    /// Every call of this frame in order, which cached views keep their part of.
+    calls: Vec<A11yCall>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
-    pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, SharedActionListener)>>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -163,6 +188,24 @@ pub(crate) struct A11y {
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
 }
 
+/// Registrations can target existing nodes or elements without a role, so
+/// discarding the new nodes alone cannot undo them.
+enum A11yUndo {
+    RestoreFocus(NodeId, Option<FocusId>),
+    PopListener(NodeId),
+}
+
+/// State that a failed prepaint pass must restore before retrying.
+pub(super) struct A11yCheckpoint {
+    node_count: usize,
+    parent_child_count: usize,
+    stack_depth: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+    undo_len: usize,
+    call_count: usize,
+}
+
 impl A11y {
     pub(crate) fn new(
         active_flag: Arc<AtomicBool>,
@@ -175,6 +218,9 @@ impl A11y {
             active_this_frame: false,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
+            transaction_depth: 0,
+            undo_log: Vec::new(),
+            calls: Vec::new(),
             node_bounds: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
             window_title,
@@ -221,8 +267,121 @@ impl A11y {
         self.active_this_frame
     }
 
+    pub(crate) fn push_node(
+        &mut self,
+        id: NodeId,
+        node: accesskit::Node,
+        bounds: Bounds<Pixels>,
+    ) -> bool {
+        if !self.nodes.push(id, node) {
+            return false;
+        }
+        // Only a new node can add bounds. A rejected duplicate must never
+        // overwrite the bounds of a node from before the transaction.
+        self.node_bounds.insert(id, bounds);
+        true
+    }
+
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
-        self.focus_ids.insert(node_id, focus_id);
+        self.calls.push(A11yCall::Focusable(node_id, focus_id));
+        let previous = self.focus_ids.insert(node_id, focus_id);
+        if self.transaction_depth > 0 {
+            self.undo_log
+                .push(A11yUndo::RestoreFocus(node_id, previous));
+        }
+    }
+
+    pub(super) fn add_action_listener(
+        &mut self,
+        node_id: NodeId,
+        action: Action,
+        listener: A11yActionListener,
+    ) {
+        self.share_action_listener(node_id, action, Rc::new(RefCell::new(listener)));
+    }
+
+    fn share_action_listener(
+        &mut self,
+        node_id: NodeId,
+        action: Action,
+        listener: SharedActionListener,
+    ) {
+        self.calls
+            .push(A11yCall::Listen(node_id, action, listener.clone()));
+        self.action_listeners
+            .entry(node_id)
+            .or_default()
+            .push((action, listener));
+        if self.transaction_depth > 0 {
+            self.undo_log.push(A11yUndo::PopListener(node_id));
+        }
+    }
+
+    pub(super) fn begin_transaction(&mut self) -> A11yCheckpoint {
+        self.transaction_depth += 1;
+        A11yCheckpoint {
+            node_count: self.nodes.all_nodes.len(),
+            parent_child_count: self
+                .nodes
+                .nodes_stack
+                .last()
+                .map_or(0, |node| node.children().len()),
+            stack_depth: self.nodes.ids_stack.len(),
+            focus: self.nodes.focus,
+            active_descendant: self.nodes.active_descendant,
+            undo_len: self.undo_log.len(),
+            call_count: self.calls.len(),
+        }
+    }
+
+    pub(super) fn rollback(&mut self, checkpoint: A11yCheckpoint) {
+        // Drawable pushes and pops in pairs. All new nodes, including
+        // synthetic children, have been completed by the time prepaint returns.
+        let nodes = &mut self.nodes;
+        debug_assert_eq!(nodes.ids_stack.len(), checkpoint.stack_depth);
+        for (id, _) in nodes.all_nodes.drain(checkpoint.node_count..) {
+            nodes.seen_ids.remove(&id);
+            self.node_bounds.remove(&id);
+            #[cfg(debug_assertions)]
+            nodes.node_info.remove(&id);
+        }
+
+        // The nearest ancestor with a role (or the window root) is still
+        // open. Keep the children it already had when the transaction began.
+        if let Some(parent) = nodes.nodes_stack.last_mut()
+            && parent.children().len() > checkpoint.parent_child_count
+        {
+            parent.set_children(parent.children()[..checkpoint.parent_child_count].to_vec());
+        }
+
+        self.calls.truncate(checkpoint.call_count);
+        nodes.focus = checkpoint.focus;
+        nodes.active_descendant = checkpoint.active_descendant;
+        for undo in self.undo_log.drain(checkpoint.undo_len..).rev() {
+            match undo {
+                A11yUndo::RestoreFocus(id, Some(focus_id)) => {
+                    self.focus_ids.insert(id, focus_id);
+                }
+                A11yUndo::RestoreFocus(id, None) => {
+                    self.focus_ids.remove(&id);
+                }
+                A11yUndo::PopListener(id) => {
+                    let listeners = self.action_listeners.get_mut(&id).unwrap();
+                    listeners.pop();
+                    if listeners.is_empty() {
+                        self.action_listeners.remove(&id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn end_transaction(&mut self) {
+        // A committed inner transaction can still be rolled back by its parent.
+        self.transaction_depth -= 1;
+        if self.transaction_depth == 0 {
+            self.undo_log.clear();
+        }
     }
 
     /// Report `node_id` as the currently-focused node, if it is present in the
@@ -256,6 +415,13 @@ impl A11y {
     }
 
     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
+        let stack = &self.nodes.ids_stack;
+        let around = SmallVec::from_slice(&stack[..stack.len().saturating_sub(1)]);
+        self.claim_active_descendant(node_id, around);
+    }
+
+    /// Makes `node_id` the active descendant when a node `around` it is focused.
+    fn claim_active_descendant(&mut self, node_id: NodeId, around: SmallVec<[NodeId; 16]>) {
         // The active descendant must be a descendant of the focused container,
         // not the focused node itself.
         if self.nodes.node_is_focused(node_id) {
@@ -266,21 +432,32 @@ impl A11y {
             }
             return;
         }
-        if self.nodes.has_node(node_id) && self.nodes.focus_is_ancestor_of_current() {
+        let focus_is_around = self
+            .nodes
+            .focus
+            .is_some_and(|focus| around.contains(&focus));
+        self.calls.push(A11yCall::ActiveDescendant(node_id, around));
+        if self.nodes.has_node(node_id) && focus_is_around {
             self.nodes.set_active_descendant(node_id);
         }
     }
 
     /// Clear per-frame state and push the root node to start a new frame.
-    pub(crate) fn begin_frame(&mut self) {
+    ///
+    /// `root_bounds` is the window's content area, in physical pixels like every other node.
+    /// Without it, UI Automation reports the native window's rectangle, whose corners are on the
+    /// frame. NVDA looks for a status bar at the bottom-left corner.
+    pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.action_listeners.clear();
-        self.nodes.begin_frame(self.window_title.as_ref());
+        self.calls.clear();
+        self.nodes
+            .begin_frame(self.window_title.as_ref(), root_bounds);
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
-    pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
+    pub(super) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
         let update = self.nodes.finalize();
         self.debug.capture(
             &update,
@@ -296,6 +473,14 @@ impl A11y {
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
         self.debug.to_json()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Window {
+    /// Returns the last accessibility tree captured for this window.
+    pub fn last_a11y_tree_update(&self) -> Option<&TreeUpdate> {
+        self.a11y.debug.last_tree_update.as_ref()
     }
 }
 
@@ -372,7 +557,7 @@ pub(crate) struct A11yNodeBuilder {
     ids_stack: SmallVec<[NodeId; 16]>,
     nodes_stack: SmallVec<[accesskit::Node; 16]>,
     /// This is the exact type required by accesskit, so we can't just make it a
-    /// `HashMap<NodeId, Node>` to remove the need for `seen_ids`
+    /// `FxHashMap<NodeId, Node>` to remove the need for `seen_ids`
     all_nodes: Vec<(NodeId, accesskit::Node)>,
     seen_ids: FxHashSet<NodeId>,
     /// The node that GPUI considers focused. Note that this may be different to
@@ -471,7 +656,7 @@ impl A11yNodeBuilder {
     }
 
     /// Push the root node to start a new frame.
-    fn begin_frame(&mut self, window_title: Option<&SharedString>) {
+    fn begin_frame(&mut self, window_title: Option<&SharedString>, root_bounds: accesskit::Rect) {
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
@@ -479,6 +664,7 @@ impl A11yNodeBuilder {
         #[cfg(debug_assertions)]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
+        root_node.set_bounds(root_bounds);
         if let Some(title) = window_title {
             root_node.set_label(title.to_string());
         }
@@ -499,6 +685,7 @@ impl A11yNodeBuilder {
         self.focus == Some(id)
     }
 
+    #[cfg(test)]
     pub(crate) fn focus_is_ancestor_of_current(&self) -> bool {
         let Some(focus) = self.focus else {
             return false;
@@ -578,7 +765,7 @@ impl A11yNodeBuilder {
         let nodes = std::mem::take(&mut self.all_nodes);
         let update = TreeUpdate {
             nodes,
-            tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
+            tree: Some(accesskit::TreeInfo::new(ROOT_NODE_ID)),
             tree_id: accesskit::TreeId::ROOT,
             focus,
         };
@@ -638,7 +825,7 @@ mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
     use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
-    use crate::FocusId;
+    use crate::{Bounds, FocusId};
     use accesskit::{NodeId, Role};
     use std::sync::{Arc, atomic::AtomicBool};
 
@@ -648,13 +835,13 @@ mod tests {
 
     fn new_builder() -> A11yNodeBuilder {
         let mut builder = A11yNodeBuilder::new();
-        builder.begin_frame(None);
+        builder.begin_frame(None, accesskit::Rect::ZERO);
         builder
     }
 
     fn new_a11y() -> A11y {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
-        a11y.begin_frame();
+        a11y.begin_frame(accesskit::Rect::ZERO);
         a11y
     }
 
@@ -901,5 +1088,149 @@ mod tests {
 
         let update = a11y.end_frame(Default::default());
         assert_eq!(update.focus, a);
+    }
+
+    #[test]
+    fn inner_rollback_preserves_the_open_parent_and_earlier_children() {
+        let mut a11y = new_a11y();
+        let parent = NodeId(1);
+        let first = NodeId(2);
+        let retried = NodeId(3);
+        let leaf = NodeId(4);
+
+        assert!(a11y.nodes.push(parent, test_node()));
+        a11y.set_focusable(parent, FocusId::default());
+        a11y.set_focus(parent);
+        let _outer = a11y.begin_transaction();
+        assert!(a11y.nodes.push_leaf(first, test_node()));
+
+        let inner = a11y.begin_transaction();
+        assert!(a11y.nodes.push(retried, test_node()));
+        a11y.set_active_descendant(retried);
+        assert!(a11y.nodes.push_leaf(leaf, test_node()));
+        a11y.nodes.pop();
+        a11y.rollback(inner);
+        a11y.end_transaction();
+
+        assert!(!a11y.nodes.has_node(leaf));
+        assert!(a11y.nodes.push(retried, test_node()));
+        a11y.nodes.pop();
+        a11y.end_transaction();
+        a11y.nodes.pop(); // parent
+
+        let update = a11y.end_frame(Default::default());
+        assert_eq!(update.focus, parent);
+        let (_, node) = update.nodes.iter().find(|(id, _)| *id == parent).unwrap();
+        assert_eq!(node.children(), &[first, retried]);
+    }
+
+    #[test]
+    fn rollback_keeps_an_earlier_active_descendant() {
+        let mut a11y = new_a11y();
+        let parent = NodeId(1);
+        let selected = NodeId(2);
+        assert!(a11y.nodes.push(parent, test_node()));
+        a11y.set_focusable(parent, FocusId::default());
+        a11y.set_focus(parent);
+        assert!(a11y.nodes.push(selected, test_node()));
+        a11y.set_active_descendant(selected);
+        a11y.nodes.pop();
+
+        let checkpoint = a11y.begin_transaction();
+        assert!(a11y.nodes.push_leaf(NodeId(3), test_node()));
+        a11y.rollback(checkpoint);
+        a11y.end_transaction();
+        a11y.nodes.pop();
+        assert_eq!(a11y.end_frame(Default::default()).focus, selected);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "Duplicate a11y node id"))]
+    fn rejected_duplicate_preserves_existing_bounds() {
+        let mut a11y = new_a11y();
+        let id = NodeId(1);
+        let original = Bounds::default();
+        assert!(a11y.push_node(id, test_node(), original));
+        a11y.nodes.pop();
+
+        let checkpoint = a11y.begin_transaction();
+        let mut moved = original;
+        moved.origin.y = crate::px(30.);
+        assert!(!a11y.push_node(id, test_node(), moved));
+        a11y.rollback(checkpoint);
+        a11y.end_transaction();
+        assert_eq!(a11y.node_bounds[&id], original);
+    }
+
+    #[test]
+    fn outer_rollback_discards_committed_inner_nodes_and_registrations() {
+        let mut a11y = new_a11y();
+        let without_role = NodeId(1);
+        let item = NodeId(2);
+        let mut handles = slotmap::SlotMap::<FocusId, ()>::with_key();
+        let original = handles.insert(());
+        let replacement = handles.insert(());
+        a11y.set_focusable(without_role, original);
+        a11y.add_action_listener(
+            ROOT_NODE_ID,
+            accesskit::Action::Click,
+            Box::new(|_, _, _| {}),
+        );
+
+        let outer = a11y.begin_transaction();
+        let _inner = a11y.begin_transaction();
+        assert!(a11y.push_node(item, test_node(), Bounds::default()));
+        a11y.set_focusable(item, replacement);
+        a11y.set_focus(item);
+        a11y.nodes.pop();
+        a11y.set_focusable(without_role, replacement);
+        a11y.add_action_listener(
+            ROOT_NODE_ID,
+            accesskit::Action::Focus,
+            Box::new(|_, _, _| {}),
+        );
+        a11y.add_action_listener(item, accesskit::Action::Click, Box::new(|_, _, _| {}));
+        a11y.end_transaction();
+
+        assert_eq!(a11y.focus_ids[&without_role], replacement);
+        assert_eq!(a11y.action_listeners[&ROOT_NODE_ID].len(), 2);
+        a11y.rollback(outer);
+        a11y.end_transaction();
+
+        assert!(!a11y.action_listeners.contains_key(&item));
+        let listeners = &a11y.action_listeners[&ROOT_NODE_ID];
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].0, accesskit::Action::Click);
+        assert_eq!(a11y.focus_ids[&without_role], original);
+        assert!(!a11y.focus_ids.contains_key(&item));
+        assert!(!a11y.node_bounds.contains_key(&item));
+        assert!(!a11y.nodes.has_node(item));
+        let update = a11y.end_frame(Default::default());
+        assert_eq!(update.focus, ROOT_NODE_ID);
+        assert_eq!(update.nodes.len(), 1);
+        assert!(update.nodes[0].1.children().is_empty());
+    }
+
+    #[test]
+    fn nested_rollbacks_restore_each_focus_mapping_in_reverse_order() {
+        let mut a11y = new_a11y();
+        let id = NodeId(1);
+        let mut handles = slotmap::SlotMap::<FocusId, ()>::with_key();
+        let original = handles.insert(());
+        let replacement = handles.insert(());
+        a11y.set_focusable(id, original);
+
+        let outer = a11y.begin_transaction();
+        a11y.set_focusable(id, replacement);
+        let inner = a11y.begin_transaction();
+        a11y.set_focusable(id, handles.insert(()));
+        a11y.set_focusable(id, handles.insert(()));
+        a11y.rollback(inner);
+        a11y.end_transaction();
+        assert_eq!(a11y.focus_ids[&id], replacement);
+
+        a11y.rollback(outer);
+        a11y.end_transaction();
+        assert_eq!(a11y.focus_ids[&id], original);
     }
 }

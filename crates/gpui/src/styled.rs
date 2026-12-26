@@ -1,9 +1,9 @@
 use crate::{
-    self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
-    DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
-    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length,
-    LetterSpacing, Pixels, SharedString, StrikethroughStyle, StyleRefinement, TextAlign,
-    TextOverflow, TextShadow, TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
+    AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
+    Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
+    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, LetterSpacing,
+    Pixels, SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextShadow,
+    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -11,6 +11,12 @@ pub use gpui_macros::{
     visibility_style_methods,
 };
 const ELLIPSIS: SharedString = SharedString::new_static("…");
+
+impl Styled for StyleRefinement {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self
+    }
+}
 
 /// A trait for elements that can be styled.
 /// Use this to opt-in to a utility CSS-like styling API.
@@ -22,6 +28,24 @@ const ELLIPSIS: SharedString = SharedString::new_static("…");
 pub trait Styled: Sized {
     /// Returns a reference to the style memory of this element.
     fn style(&mut self) -> &mut StyleRefinement;
+
+    /// Applies a closure or named function to group styles in a builder chain.
+    ///
+    /// ```
+    /// use gpui::{Styled, div, white};
+    ///
+    /// let mut block = div().styled(|s| {
+    ///     s.size_8()
+    ///         .border_1()
+    ///         .border_dashed()
+    ///         .rounded_md()
+    ///         .border_color(white())
+    /// });
+    /// assert_eq!(block.style().border_color, Some(white()));
+    /// ```
+    fn styled(self, apply: impl FnOnce(Self) -> Self) -> Self {
+        apply(self)
+    }
 
     gpui_macros::style_helpers!();
     gpui_macros::visibility_style_methods!();
@@ -120,30 +144,31 @@ pub trait Styled: Sized {
     }
 
     /// Sets the text alignment to left
-    fn text_left(mut self) -> Self {
+    fn text_left(self) -> Self {
         self.text_align(TextAlign::Left)
     }
 
     /// Sets the text alignment to center
-    fn text_center(mut self) -> Self {
+    fn text_center(self) -> Self {
         self.text_align(TextAlign::Center)
     }
 
     /// Sets the text alignment to right
-    fn text_right(mut self) -> Self {
+    fn text_right(self) -> Self {
         self.text_align(TextAlign::Right)
     }
 
     /// Sets the truncate to prevent text from wrapping and truncate overflowing text with an ellipsis (…) if needed.
+    /// Only the width is clipped, so descenders reaching below a tight line height stay whole.
     /// [Docs](https://tailwindcss.com/docs/text-overflow#truncate)
-    fn truncate(mut self) -> Self {
-        self.overflow_hidden().whitespace_nowrap().text_ellipsis()
+    fn truncate(self) -> Self {
+        self.overflow_x_hidden().whitespace_nowrap().text_ellipsis()
     }
 
     /// Sets number of lines to show before truncating the text.
     /// [Docs](https://tailwindcss.com/docs/line-clamp)
     fn line_clamp(mut self, lines: usize) -> Self {
-        let mut text_style = self.text_style();
+        let text_style = self.text_style();
         text_style.line_clamp = Some(lines);
         self.overflow_hidden()
     }
@@ -560,6 +585,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Clips this element and its subtree to its rounded corners by painting them into an
+    /// offscreen layer. A content mask only clips to a rectangle, so this is what lets a picture
+    /// or a blur inside follow the element's curve. The element's own drop shadows are clipped
+    /// too.
+    fn clip_corners(mut self) -> Self {
+        self.style().filter.get_or_insert_default().clip_corners = true;
+        self
+    }
+
     /// Uniformly scales this element and its subtree as one composited image around the center of
     /// the element's original bounds.
     ///
@@ -600,9 +634,40 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Fades this element and its subtree as one composited image, where [`Self::opacity`] fades
+    /// each primitive on its own, so overlapping children do not show through each other.
+    ///
+    /// The layer is a backdrop root, as an element with an opacity is in CSS. A backdrop blur
+    /// inside it blurs only what the layer holds, never what is painted under it, so the blur
+    /// is part of the faded image rather than a frost that grows over whatever lies below. The
+    /// current WebGL renderer does not composite layer filters.
+    fn layer_opacity(mut self, opacity: f32) -> Self {
+        assert!(opacity.is_finite(), "layer opacity must be finite");
+        self.style().filter.get_or_insert_default().opacity = Some(opacity.clamp(0., 1.));
+        self
+    }
+
     /// Blurs whatever is painted behind this element.
     fn backdrop_blur(mut self, blur: Pixels) -> Self {
         self.style().backdrop_blur = Some(blur);
+        self
+    }
+
+    /// Saturates the blurred backdrop by `factor` before any tint, so the colours under a thick
+    /// tint still come through: 1 leaves them as they are and 0 turns them grey. It takes
+    /// [`Self::backdrop_blur`] to show.
+    fn backdrop_saturate(mut self, factor: f32) -> Self {
+        self.style().backdrop_saturation = Some(factor.max(0.));
+        self
+    }
+
+    /// Mixes the blurred backdrop `amount` of the way towards `color`, alpha included. See
+    /// [`crate::BackdropTint`]. It takes [`Self::backdrop_blur`] to show.
+    fn backdrop_tint(mut self, color: impl Into<Hsla>, amount: f32) -> Self {
+        self.style().backdrop_tint = Some(crate::BackdropTint {
+            color: color.into(),
+            amount: amount.clamp(0., 1.),
+        });
         self
     }
 
@@ -838,6 +903,9 @@ pub trait Styled: Sized {
     }
 
     /// Sets the line height of this element and its children.
+    ///
+    /// A fraction such as `relative(1.5)` is inherited as a multiplier, like
+    /// unitless `line-height: 1.5` in CSS. Each child applies it to its own font size.
     fn line_height(mut self, line_height: impl Into<DefiniteLength>) -> Self {
         self.text_style().line_height = Some(line_height.into());
         self
@@ -860,6 +928,21 @@ pub trait Styled: Sized {
     /// pixels therefore draws exactly as it would on the grid, and only what moves softens.
     fn pixel_snap(mut self, snap: bool) -> Self {
         self.style().pixel_snap = Some(snap);
+        self
+    }
+
+    /// Lays the horizontal edges of this element and its subtree out off the device pixel grid
+    /// with `false`, or back on it with `true`, whatever [`Styled::pixel_snap`] does for the
+    /// vertical ones and for painting. Only where edges land follows this: the lengths of its
+    /// children still round to whole pixels before layout wherever `pixel_snap` keeps the grid.
+    ///
+    /// Text that slides sideways inside an element that animates off the grid wants this
+    /// together with `pixel_snap(true)`: it then follows its parent by fractions of a pixel,
+    /// placed at a quarter pixel across, while it stays hinted on a whole-pixel baseline, as it
+    /// draws at rest. Off the grid both ways it would be drawn unhinted on a fractional baseline,
+    /// and would drop as the animation starts and jump back as it ends.
+    fn pixel_snap_x(mut self, snap: bool) -> Self {
+        self.style().pixel_snap_x = Some(snap);
         self
     }
 

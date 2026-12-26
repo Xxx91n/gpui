@@ -5,6 +5,7 @@
 use anyhow::{Context as _, anyhow};
 use core::fmt::Debug;
 use derive_more::{Add, AddAssign, Div, DivAssign, Mul, Neg, Sub, SubAssign};
+use gpui_util::canonical_float_bits;
 use refineable::Refineable;
 use schemars::{JsonSchema, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -17,8 +18,6 @@ use std::{
     ops::{Add, Div, Mul, MulAssign, Neg, Sub},
 };
 use taffy::prelude::{TaffyGridLine, TaffyGridSpan};
-
-use crate::{App, DisplayId};
 
 /// Axis in a 2D cartesian space.
 #[derive(Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -48,7 +47,7 @@ pub trait Along {
     fn along(&self, axis: Axis) -> Self::Unit;
 
     /// Applies the given function to the unit along the given axis and returns a new value.
-    fn apply_along(&self, axis: Axis, f: impl FnOnce(Self::Unit) -> Self::Unit) -> Self;
+    fn apply_along(&self, axis: Axis, f: impl Fn(Self::Unit) -> Self::Unit) -> Self;
 }
 
 /// Describes a location in a 2D cartesian space.
@@ -169,7 +168,7 @@ impl<T: Clone + Debug + Default + PartialEq> Along for Point<T> {
         }
     }
 
-    fn apply_along(&self, axis: Axis, f: impl FnOnce(T) -> T) -> Point<T> {
+    fn apply_along(&self, axis: Axis, f: impl Fn(T) -> T) -> Point<T> {
         match axis {
             Axis::Horizontal => Point {
                 x: f(self.x.clone()),
@@ -516,7 +515,7 @@ where
     }
 
     /// Returns the value of this size along the given axis.
-    fn apply_along(&self, axis: Axis, f: impl FnOnce(T) -> T) -> Self {
+    fn apply_along(&self, axis: Axis, f: impl Fn(T) -> T) -> Self {
         match axis {
             Axis::Horizontal => Size {
                 width: f(self.width.clone()),
@@ -733,39 +732,6 @@ pub fn bounds<T: Clone + Debug + Default + PartialEq>(
     size: Size<T>,
 ) -> Bounds<T> {
     Bounds { origin, size }
-}
-
-impl Bounds<Pixels> {
-    /// Generate a centered bounds for the given display or primary display if none is provided
-    pub fn centered(display_id: Option<DisplayId>, size: Size<Pixels>, cx: &App) -> Self {
-        let display = display_id
-            .and_then(|id| cx.find_display(id))
-            .or_else(|| cx.primary_display());
-
-        display
-            .map(|display| {
-                let visible_bounds = display.visible_bounds();
-                Bounds::centered_at(visible_bounds.center(), size.min(&visible_bounds.size))
-            })
-            .unwrap_or_else(|| Bounds {
-                origin: point(px(0.), px(0.)),
-                size,
-            })
-    }
-
-    /// Generate maximized bounds for the given display or primary display if none is provided
-    pub fn maximized(display_id: Option<DisplayId>, cx: &App) -> Self {
-        let display = display_id
-            .and_then(|id| cx.find_display(id))
-            .or_else(|| cx.primary_display());
-
-        display
-            .map(|display| display.bounds())
-            .unwrap_or_else(|| Bounds {
-                origin: point(px(0.), px(0.)),
-                size: size(px(1024.), px(768.)),
-            })
-    }
 }
 
 impl<T> Bounds<T>
@@ -1186,6 +1152,37 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
         let top_left = self.origin.min(&other.origin);
         let bottom_right = self.bottom_right().max(&other.bottom_right());
         Bounds::from_corners(top_left, bottom_right)
+    }
+
+    /// Computes the smallest `Bounds` that covers the area of both `Bounds`.
+    ///
+    /// Unlike [`Bounds::union`], an empty `Bounds` covers nothing, so joining with it returns
+    /// the other `Bounds` unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use gpui::{Bounds, Point, Size};
+    /// let bounds = Bounds {
+    ///     origin: Point { x: 5, y: 5 },
+    ///     size: Size { width: 10, height: 10 },
+    /// };
+    /// let empty = Bounds {
+    ///     origin: Point { x: 0, y: 0 },
+    ///     size: Size { width: 0, height: 10 },
+    /// };
+    ///
+    /// assert_eq!(bounds.join(&empty), bounds);
+    /// assert_eq!(empty.join(&bounds), bounds);
+    /// ```
+    pub fn join(&self, other: &Self) -> Self {
+        if self.is_empty() {
+            other.clone()
+        } else if other.is_empty() {
+            self.clone()
+        } else {
+            self.union(other)
+        }
     }
 }
 
@@ -1714,6 +1711,26 @@ impl Bounds<Pixels> {
     }
 }
 
+impl Bounds<ScaledPixels> {
+    /// The whole device pixels these bounds cross, so a fractional edge keeps the pixel it
+    /// partly covers. Empty bounds stay as they are.
+    pub fn covered_pixels(self) -> Self {
+        if self.size.width.0 <= 0. || self.size.height.0 <= 0. {
+            return self;
+        }
+        Bounds::from_corners(
+            point(
+                ScaledPixels(self.origin.x.0.floor()),
+                ScaledPixels(self.origin.y.0.floor()),
+            ),
+            point(
+                ScaledPixels(self.bottom_right().x.0.ceil()),
+                ScaledPixels(self.bottom_right().y.0.ceil()),
+            ),
+        )
+    }
+}
+
 impl Bounds<DevicePixels> {
     /// Convert the bounds from physical pixels to logical pixels
     pub fn to_pixels(self, scale_factor: f32) -> Bounds<Pixels> {
@@ -1761,6 +1778,22 @@ pub struct Edges<T: Clone + Debug + Default + PartialEq> {
     pub left: T,
 }
 
+impl<T> Add for Edges<T>
+where
+    T: Add<Output = T> + Clone + Debug + Default + PartialEq,
+{
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        Self {
+            top: self.top + rhs.top,
+            right: self.right + rhs.right,
+            bottom: self.bottom + rhs.bottom,
+            left: self.left + rhs.left,
+        }
+    }
+}
+
 impl<T> Mul for Edges<T>
 where
     T: Mul<Output = T> + Clone + Debug + Default + PartialEq,
@@ -1769,9 +1802,9 @@ where
 
     fn mul(self, rhs: Self) -> Self::Output {
         Self {
-            top: self.top.clone() * rhs.top,
-            right: self.right.clone() * rhs.right,
-            bottom: self.bottom.clone() * rhs.bottom,
+            top: self.top * rhs.top,
+            right: self.right * rhs.right,
+            bottom: self.bottom * rhs.bottom,
             left: self.left * rhs.left,
         }
     }
@@ -1981,10 +2014,10 @@ impl Edges<DefiniteLength> {
         }
     }
 
-    /// Converts the `DefiniteLength` to `Pixels` based on the parent size and the REM size.
+    /// Resolves horizontal edges against the supplied width and vertical edges against the height.
     ///
-    /// This method allows for a `DefiniteLength` value to be converted into pixels, taking into account
-    /// the size of the parent element (for percentage-based lengths) and the size of a rem unit (for rem-based lengths).
+    /// This is appropriate for positional insets. For padding, all four percentages
+    /// use the containing block's width instead.
     ///
     /// # Arguments
     ///
@@ -2142,6 +2175,37 @@ impl Edges<Pixels> {
     /// The maximum `Pixels` value among all four edges.
     pub fn max(&self) -> Pixels {
         self.top.max(self.right).max(self.bottom).max(self.left)
+    }
+}
+
+impl<T> Along for Edges<T>
+where
+    T: Clone + Debug + Default + PartialEq + Add<Output = T>,
+{
+    type Unit = T;
+
+    fn along(&self, axis: Axis) -> Self::Unit {
+        match axis {
+            Axis::Horizontal => self.left.clone() + self.right.clone(),
+            Axis::Vertical => self.top.clone() + self.bottom.clone(),
+        }
+    }
+
+    fn apply_along(&self, axis: Axis, f: impl Fn(Self::Unit) -> Self::Unit) -> Self {
+        match axis {
+            Axis::Horizontal => Edges {
+                top: self.top.clone(),
+                bottom: self.bottom.clone(),
+                right: f(self.right.clone()),
+                left: f(self.left.clone()),
+            },
+            Axis::Vertical => Edges {
+                top: f(self.top.clone()),
+                bottom: f(self.bottom.clone()),
+                right: self.right.clone(),
+                left: self.left.clone(),
+            },
+        }
     }
 }
 
@@ -2587,7 +2651,7 @@ impl From<Pixels> for Corners<Pixels> {
     }
 }
 
-/// Represents an angle in Radians
+/// An angle in radians. See [`radians`], [`degrees`], [`gradians`] and [`turns`].
 #[derive(
     Clone,
     Copy,
@@ -2607,43 +2671,67 @@ impl From<Pixels> for Corners<Pixels> {
 #[repr(transparent)]
 pub struct Radians(pub f32);
 
-/// Create a `Radian` from a raw value
-pub fn radians(value: f32) -> Radians {
+/// Creates an angle in radians. One turn is 2π radians.
+pub const fn radians(value: f32) -> Radians {
     Radians(value)
 }
 
-/// A type representing a percentage value.
-#[derive(
-    Clone,
-    Copy,
-    Default,
-    Add,
-    AddAssign,
-    Sub,
-    SubAssign,
-    Neg,
-    Div,
-    DivAssign,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    Debug,
-)]
-#[repr(transparent)]
-pub struct Percentage(pub f32);
-
-/// Generate a `Radian` from a percentage of a full circle.
-pub fn percentage(value: f32) -> Percentage {
-    debug_assert!(
-        (0.0..=1.0).contains(&value),
-        "Percentage must be between 0 and 1"
-    );
-    Percentage(value)
+/// Creates an angle in degrees. One turn is 360 degrees.
+pub const fn degrees(value: f32) -> Radians {
+    radians(value.to_radians())
 }
 
-impl From<Percentage> for Radians {
-    fn from(value: Percentage) -> Self {
-        radians(value.0 * std::f32::consts::PI * 2.0)
+/// Creates an angle in gradians. One turn is 400 gradians.
+pub const fn gradians(value: f32) -> Radians {
+    turns(value / 400.)
+}
+
+/// Creates an angle in turns, preserving negative and multiple revolutions.
+pub const fn turns(value: f32) -> Radians {
+    radians(value * std::f32::consts::TAU)
+}
+
+#[expect(deprecated)]
+pub(crate) mod legacy_angles {
+    use crate::{Radians, turns};
+    use derive_more::{Add, AddAssign, Div, DivAssign, Neg, Sub, SubAssign};
+    use serde::{Deserialize, Serialize};
+
+    /// A fraction of a full turn.
+    #[deprecated(since = "0.4.0", note = "use Radians and turns(value) instead")]
+    #[derive(
+        Clone,
+        Copy,
+        Default,
+        Add,
+        AddAssign,
+        Sub,
+        SubAssign,
+        Neg,
+        Div,
+        DivAssign,
+        PartialEq,
+        Serialize,
+        Deserialize,
+        Debug,
+    )]
+    #[repr(transparent)]
+    pub struct Percentage(pub f32);
+
+    /// Creates a fraction of a full turn between zero and one.
+    #[deprecated(since = "0.4.0", note = "use turns(value) instead")]
+    pub fn percentage(value: f32) -> Percentage {
+        debug_assert!(
+            (0.0..=1.0).contains(&value),
+            "Percentage must be between 0 and 1"
+        );
+        Percentage(value)
+    }
+
+    impl From<Percentage> for Radians {
+        fn from(value: Percentage) -> Self {
+            turns(value.0)
+        }
     }
 }
 
@@ -2680,13 +2768,62 @@ impl From<Percentage> for Radians {
     Neg,
     Div,
     DivAssign,
-    PartialEq,
     Serialize,
     Deserialize,
     JsonSchema,
 )]
 #[repr(transparent)]
 pub struct Pixels(pub(crate) f32);
+
+/// Logical pixels for large coordinates. Convert to `Pixels` after subtracting
+/// the viewport origin so the result retains subpixel precision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Add, AddAssign, Sub, Neg, Div)]
+#[repr(transparent)]
+pub(crate) struct PrecisePixels(f64);
+
+impl PrecisePixels {
+    pub(crate) const ZERO: Self = Self(0.);
+
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+
+    pub(crate) fn clamp(self, min: Self, max: Self) -> Self {
+        Self(self.0.clamp(min.0, max.0))
+    }
+
+    pub(crate) fn round_to_hundredth(self) -> Self {
+        Self((self.0 * 100.).round() / 100.)
+    }
+}
+
+impl From<Pixels> for PrecisePixels {
+    fn from(value: Pixels) -> Self {
+        Self(value.to_f64())
+    }
+}
+
+impl From<PrecisePixels> for Pixels {
+    fn from(value: PrecisePixels) -> Self {
+        Self::from(value.0)
+    }
+}
+
+impl Mul<usize> for PrecisePixels {
+    type Output = Self;
+
+    fn mul(self, rhs: usize) -> Self {
+        Self(self.0 * rhs as f64)
+    }
+}
+
+impl Div for PrecisePixels {
+    type Output = f64;
+
+    fn div(self, rhs: Self) -> f64 {
+        self.0 / rhs.0
+    }
+}
 
 impl Div for Pixels {
     type Output = f32;
@@ -2803,6 +2940,12 @@ impl Pixels {
         self.0
     }
 
+    /// Converts to `i32`, truncating toward zero.
+    /// Out-of-range values saturate, and NaN becomes zero.
+    pub fn to_i32(self) -> i32 {
+        self.0 as i32
+    }
+
     /// Floors the `Pixels` value to the nearest whole number.
     ///
     /// # Returns
@@ -2886,6 +3029,17 @@ impl Pixels {
     }
 }
 
+// Match canonical_float_bits: signed zeros compare equal, NaNs retain their bits.
+pub(crate) fn canonical_float_cmp(a: f32, b: f32) -> cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
+}
+
+impl PartialEq for Pixels {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
 impl Eq for Pixels {}
 
 impl PartialOrd for Pixels {
@@ -2896,13 +3050,13 @@ impl PartialOrd for Pixels {
 
 impl Ord for Pixels {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.0.total_cmp(&other.0)
+        canonical_float_cmp(self.0, other.0)
     }
 }
 
 impl std::hash::Hash for Pixels {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.to_bits().hash(state);
+        canonical_float_bits(self.0).hash(state);
     }
 }
 
@@ -3082,7 +3236,7 @@ impl From<usize> for DevicePixels {
 /// a single logical pixel may correspond to multiple physical pixels. By using `ScaledPixels`,
 /// dimensions and positions can be specified in a way that scales appropriately across different
 /// display resolutions.
-#[derive(Clone, Copy, Default, Add, AddAssign, Sub, SubAssign, Div, DivAssign, PartialEq)]
+#[derive(Clone, Copy, Default, Add, AddAssign, Sub, SubAssign, Neg, Div, DivAssign)]
 #[repr(transparent)]
 pub struct ScaledPixels(pub f32);
 
@@ -3120,6 +3274,12 @@ impl ScaledPixels {
     }
 }
 
+impl PartialEq for ScaledPixels {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_float_bits(self.0) == canonical_float_bits(other.0)
+    }
+}
+
 impl Eq for ScaledPixels {}
 
 impl PartialOrd for ScaledPixels {
@@ -3128,9 +3288,11 @@ impl PartialOrd for ScaledPixels {
     }
 }
 
+// `BoundsTree` encodes this ordering as integers in `encode_scaled_pixels`, so
+// changing it must change that too.
 impl Ord for ScaledPixels {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.0.total_cmp(&other.0)
+        canonical_float_cmp(self.0, other.0)
     }
 }
 
@@ -3236,16 +3398,23 @@ impl MulAssign<f32> for ScaledPixels {
     }
 }
 
-/// Represents a length in rems, a unit based on the font-size of the window, which can be assigned with [`Window::set_rem_size`][set_rem_size].
+impl std::iter::Sum for ScaledPixels {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |a, b| a + b)
+    }
+}
+
+impl<'a> std::iter::Sum<&'a ScaledPixels> for ScaledPixels {
+    fn sum<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |a, b| a + *b)
+    }
+}
+
+/// A multiple of [`Window::rem_size`](crate::Window::rem_size), which defaults to 16px.
 ///
-/// Rems are used for defining lengths that are scalable and consistent across different UI elements.
-/// The value of `1rem` is typically equal to the font-size of the root element (often the `<html>` element in browsers),
-/// making it a flexible unit that adapts to the user's text size preferences. In this framework, `rems` serve a similar
-/// purpose, allowing for scalable and accessible design that can adjust to different display settings or user preferences.
-///
-/// For example, if the root element's font-size is `16px`, then `1rem` equals `16px`. A length of `2rems` would then be `32px`.
-///
-/// [set_rem_size]: crate::Window::set_rem_size
+/// Unlike CSS, GPUI does not derive this size from the root element's font size.
+/// Set it for the window with [`Window::set_rem_size`](crate::Window::set_rem_size)
+/// or override it for a subtree with [`Window::with_rem_size`](crate::Window::with_rem_size).
 #[derive(Clone, Copy, Default, Add, Sub, Mul, Div, Neg, PartialEq)]
 pub struct Rems(pub f32);
 
@@ -3255,10 +3424,6 @@ impl Rems {
     /// Convert this Rem value to pixels.
     pub fn to_pixels(self, rem_size: Pixels) -> Pixels {
         self * rem_size
-    }
-    /// Convert from pixels to Rem
-    pub fn from_pixels(length: Pixels, window: &gpui::Window) -> Self {
-        Self(length / window.rem_size())
     }
 }
 
@@ -3302,10 +3467,8 @@ impl TryFrom<&'_ str> for Rems {
 
 /// Represents an absolute length in pixels or rems.
 ///
-/// `AbsoluteLength` can be either a fixed number of pixels, which is an absolute measurement not
-/// affected by the current font size, or a number of rems, which is relative to the font size of
-/// the root element. It is used for specifying dimensions that are either independent of or
-/// related to the typographic scale.
+/// Both units can be resolved without knowing the containing block's size
+/// or the current element's font size.
 #[derive(Clone, Copy, Neg, PartialEq)]
 pub enum AbsoluteLength {
     /// A length in pixels.
@@ -3463,16 +3626,12 @@ impl Serialize for AbsoluteLength {
     }
 }
 
-/// A non-auto length that can be defined in pixels, rems, or percent of parent.
-///
-/// This enum represents lengths that have a specific value, as opposed to lengths that are automatically
-/// determined by the context. It includes absolute lengths in pixels or rems, and relative lengths as a
-/// fraction of the parent's size.
+/// A non-auto length in pixels, rems, or a fraction of a property-specific base.
 #[derive(Clone, Copy, Neg, PartialEq)]
 pub enum DefiniteLength {
     /// An absolute length specified in pixels or rems.
     Absolute(AbsoluteLength),
-    /// A relative length specified as a fraction of the parent's size, between 0 and 1.
+    /// A fraction of the reference size, where `1.0` means 100%. See [`relative`].
     Fraction(f32),
 }
 
@@ -3526,7 +3685,7 @@ impl Display for DefiniteLength {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DefiniteLength::Absolute(length) => write!(f, "{length}"),
-            DefiniteLength::Fraction(fraction) => write!(f, "{}%", (fraction * 100.0) as i32),
+            DefiniteLength::Fraction(fraction) => write!(f, "{}%", fraction * 100.0),
         }
     }
 }
@@ -3618,10 +3777,10 @@ impl Default for DefiniteLength {
     }
 }
 
-/// A length that can be defined in pixels, rems, percent of parent, or auto.
+/// A length in pixels, rems, percentages, or `auto`.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Length {
-    /// A definite length specified either in pixels, rems, or as a fraction of the parent's size.
+    /// A length specified in pixels, rems, or as a fraction of a reference size.
     Definite(DefiniteLength),
     /// An automatic length that is determined by the context in which it is used.
     Auto,
@@ -3702,25 +3861,17 @@ impl Serialize for Length {
     }
 }
 
-/// Constructs a `DefiniteLength` representing a relative fraction of a parent size.
+/// Constructs a fraction of a reference size. For example, `relative(1.5)` means 150%.
 ///
-/// This function creates a `DefiniteLength` that is a specified fraction of a parent's dimension.
-/// The fraction should be a floating-point number between 0.0 and 1.0, where 1.0 represents 100% of the parent's size.
-///
-/// # Arguments
-///
-/// * `fraction` - The fraction of the parent's size, between 0.0 and 1.0.
-///
-/// # Returns
-///
-/// A `DefiniteLength` representing the relative length as a fraction of the parent's size.
+/// The property determines the reference size and allowed range. For example,
+/// padding uses the containing block's width, while line height uses the element's font size.
 pub const fn relative(fraction: f32) -> DefiniteLength {
     DefiniteLength::Fraction(fraction)
 }
 
 /// Returns the Golden Ratio, i.e. `~(1.0 + sqrt(5.0)) / 2.0`.
 pub const fn phi() -> DefiniteLength {
-    relative(1.618_034)
+    relative(std::f32::consts::GOLDEN_RATIO)
 }
 
 /// Constructs a `Rems` value representing a length in rems.
@@ -3983,6 +4134,71 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn angle_units_preserve_direction_and_revolutions() {
+        const QUARTER: Radians = radians(std::f32::consts::FRAC_PI_2);
+        const ANGLES: [Radians; 3] = [degrees(90.), gradians(100.), turns(0.25)];
+        assert_eq!(ANGLES, [QUARTER; 3]);
+        assert_eq!(degrees(-90.), -QUARTER);
+        assert_eq!(gradians(-100.), -QUARTER);
+        assert_eq!(turns(-0.25), -QUARTER);
+        assert_eq!(turns(2.5), radians(2.5 * std::f32::consts::TAU));
+    }
+
+    #[test]
+    fn fractional_percentages_round_trip() {
+        for value in ["12.5%", "0.5%", "-12.5%", "150.25%"] {
+            let length = Length::try_from(value).unwrap();
+            assert_eq!(length.to_string(), value);
+        }
+    }
+
+    #[test]
+    fn test_pixels_to_i32() {
+        for (value, expected) in [
+            (12.9, 12),
+            (-12.9, -12),
+            (f32::MAX, i32::MAX),
+            (f32::MIN, i32::MIN),
+            (f32::INFINITY, i32::MAX),
+            (f32::NEG_INFINITY, i32::MIN),
+            (f32::NAN, 0),
+        ] {
+            assert_eq!(px(value).to_i32(), expected);
+        }
+    }
+
+    #[test]
+    fn test_bounds_join() {
+        let bounds = Bounds {
+            origin: Point { x: 5.0, y: 5.0 },
+            size: Size {
+                width: 5.0,
+                height: 5.0,
+            },
+        };
+        let other = Bounds {
+            origin: Point { x: 20.0, y: 0.0 },
+            size: Size {
+                width: 5.0,
+                height: 5.0,
+            },
+        };
+        assert_eq!(bounds.join(&other), bounds.union(&other));
+
+        let empty = Bounds {
+            origin: Point { x: 0.0, y: 0.0 },
+            size: Size {
+                width: 0.0,
+                height: 10.0,
+            },
+        };
+        assert_eq!(bounds.join(&empty), bounds);
+        assert_eq!(empty.join(&bounds), bounds);
+        assert_eq!(Bounds::default().join(&bounds), bounds);
+        assert_ne!(bounds.union(&empty), bounds);
+    }
 
     #[test]
     fn test_bounds_intersects() {
